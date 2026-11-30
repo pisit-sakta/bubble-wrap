@@ -419,6 +419,12 @@ export async function streamGemini(
   try {
     const turns = await gatherTurns(messages);
     const outLimit = (await cachedGeminiModels(settings)).find(m => m.id === model)?.out;
+    // OpenRouter reserves credit for the largest reply a request allows, and refuses the
+    // request (402) if the key can't cover that — so asking for a model's theoretical
+    // maximum, which can be most of a million tokens, fails on any key with a modest
+    // balance or spending limit. 64k is plenty for one part; a reply that needs more is
+    // continued in a further request anyway.
+    let orMax = Math.min(outLimit || 65536, 65536);
 
     // OpenRouter carries recordings inside the request itself: check they can go.
     if (viaOpenRouter) {
@@ -465,7 +471,7 @@ export async function streamGemini(
         }
         // Ask for the model's whole allowance; unknown model → leave it to the provider's default.
         const body: any = { model, messages: msgs, stream: true };
-        if (outLimit) body.max_tokens = outLimit;
+        body.max_tokens = orMax;
         if (thinking()) body.reasoning = thinking();
         return body;
       };
@@ -536,6 +542,19 @@ export async function streamGemini(
           await ensureUploads(true);
           round--;
           continue;
+        }
+        // The key can't cover even that much. The refusal says what it can cover: ask
+        // for that instead. Below a couple of thousand tokens there is nothing useful to
+        // ask for — the key is simply out of credit.
+        if (viaOpenRouter && resp.status === 402) {
+          const afford = Number((/can only afford (\d+)/i.exec(err.message) || [])[1]);
+          if (afford >= 2000 && Math.floor(afford * 0.9) < orMax) {
+            orMax = Math.floor(afford * 0.9);
+            cb.onStatus?.(`↻ The key's credit covers ${afford.toLocaleString()} tokens of reply — asking within that…`);
+            round--;
+            continue;
+          }
+          throw new Error(`OpenRouter says this key is out of credit${afford ? ` (it can pay for about ${afford.toLocaleString()} more tokens)` : ''}. Add credits or raise the key's limit at openrouter.ai, then press Resume — nothing done so far is lost.`);
         }
         // The thinking setting isn't one this model takes: next one down.
         if (rung >= 0 && rung < rungs.length - 1 && resp.status === 400 && /think|reasoning|effort/i.test(err.message)) {
