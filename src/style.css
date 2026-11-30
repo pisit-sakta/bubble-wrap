@@ -957,3 +957,12 @@ details.adv .sub h4 {
 .save-bar.nudge { animation: save-nudge 0.4s var(--ease); }
 @keyframes save-nudge { 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }
 .field select.history { margin-top: 6px; font-size: 12px; color: var(--text-dim); }
+
+/* ─── Transcription jobs: resume / save buttons under the reply ─── */
+.transcript-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 4px 2px; }
+.transcript-actions:empty { display: none; }
+.transcript-actions button {
+  background: var(--bg-elev-2); color: var(--text); border: 1px solid var(--border);
+  padding: 7px 12px; border-radius: 10px; font-size: 13px; font-weight: 500;
+}
+.transcript-actions button:active { background: var(--accent); color: #fff; border-color: transparent; }

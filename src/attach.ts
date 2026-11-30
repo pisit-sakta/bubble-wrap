@@ -1,6 +1,7 @@
 import type { Attachment, Message } from './types';
 import { fileToDataUrl, fileToText } from './api';
 import { putBlob } from './db';
+import { analyzeAudio } from './audiosplit';
 import { normalizeImage, sniffImageType, looksLikePdf, looksLikeSvg, splitDataUrl, base64ToBlob } from './image';
 
 let pdfjsModule: any = null;
@@ -22,7 +23,7 @@ async function getPdfjs() {
   return lib;
 }
 
-export async function fileToAttachment(file: File, opts: { media?: boolean } = {}): Promise<Attachment> {
+export async function fileToAttachment(file: File, opts: { media?: boolean; transcribe?: boolean } = {}): Promise<Attachment> {
   const id = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
   // What the picker claims the file is. That is frequently empty, or the meaningless
   // application/octet-stream (Android, share sheets), so fall back to the extension —
@@ -33,11 +34,22 @@ export async function fileToAttachment(file: File, opts: { media?: boolean } = {
 
   // Recordings. Never read into memory here: the file goes to disk as-is and is uploaded
   // at send time (gemini.ts). `.ts` is TypeScript far more often than an MPEG stream.
-  if (/^(audio|video)\//.test(claimed) && !/\.(ts|tsx)$/i.test(file.name)) {
+  // The type comes from the label or extension, and failing both, from the file's first
+  // bytes — a recording shared from another app often arrives with neither.
+  const media = /^(audio|video)\//.test(claimed) && !/\.(ts|tsx)$/i.test(file.name)
+    ? (MEDIA_MIME[claimed] || claimed)
+    : claimed === 'application/octet-stream' ? sniffAudioType(head) : null;
+  if (media) {
     if (!opts.media) throw new Error('audio and video only work in Gemini mode — type /gemini to switch.');
-    if (!file.size) throw new Error('the file is empty.');
-    await putBlob(id, file);
-    return { ...base, mime: MEDIA_MIME[claimed] || claimed, kind: 'media' };
+    if (!file.size) throw new Error('the file is empty (0 bytes) — the recording may not have finished saving.');
+    // In transcription mode the file's own index says exactly how long it runs, and whether
+    // it can be cut into parts. A file that can is never uploaded whole, so Google's 2 GB
+    // ceiling on a single upload only matters for one that can't.
+    const plan = opts.transcribe ? await analyzeAudio(file) : null;
+    if (!plan && file.size > 2 * 1024 * 1024 * 1024) throw new Error(`it is ${formatBytes(file.size)}; Google accepts recordings up to 2 GB. Export it as MP3 or M4A to shrink it.`);
+    const duration = plan?.duration ?? await mediaDuration(file);
+    const stored = await putBlob(id, file);
+    return { ...base, mime: media, kind: 'media', duration, ...(stored ? {} : { unsaved: true }) } as Attachment;
   }
 
   const isSvg = claimed === 'image/svg+xml' || (claimed === 'application/octet-stream' && looksLikeSvg(head));
@@ -117,6 +129,32 @@ function retagDataUrl(dataUrl: string, mime: string): string {
   const comma = dataUrl.indexOf(',');
   if (comma === -1 || !dataUrl.startsWith('data:')) return dataUrl;
   return `data:${mime};base64,${dataUrl.slice(comma + 1)}`;
+}
+
+function sniffAudioType(b: Uint8Array): string | null {
+  const ascii = (at: number, n: number) => String.fromCharCode(...b.slice(at, at + n));
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') return 'audio/wav';
+  if (ascii(0, 3) === 'ID3' || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && (b[1] & 0x06) !== 0)) return 'audio/mpeg';
+  if (ascii(0, 4) === 'fLaC') return 'audio/flac';
+  if (ascii(0, 4) === 'OggS') return 'audio/ogg';
+  if (ascii(4, 4) === 'ftyp') return /^(M4A|M4B)/.test(ascii(8, 4)) ? 'audio/mp4' : 'video/mp4';
+  if (ascii(0, 4) === 'FORM' && ascii(8, 4) === 'AIFF') return 'audio/aiff';
+  return null;
+}
+
+// How long a recording runs, if the browser can tell without decoding it (it reads the
+// header only). Best effort: an odd file just has no known length.
+function mediaDuration(file: Blob): Promise<number | undefined> {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const el = document.createElement('audio');
+    const done = (d?: number) => { clearTimeout(timer); el.removeAttribute('src'); URL.revokeObjectURL(url); resolve(d && Number.isFinite(d) && d > 0 ? d : undefined); };
+    const timer = setTimeout(() => done(), 5000);
+    el.preload = 'metadata';
+    el.onloadedmetadata = () => done(el.duration);
+    el.onerror = () => done();
+    el.src = url;
+  });
 }
 
 // Labels browsers and phones use → the ones Gemini lists.

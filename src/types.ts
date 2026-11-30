@@ -96,6 +96,9 @@ export interface Settings {
   openrouter_api_key: string;     // sk-or-v1-…
   openrouter_model: string;       // google/gemini-…
   gemini_system_prompt: string;   // instructions used in Gemini mode instead of the Claude prompts
+  // Transcription mode: an attached recording becomes a transcript document — cut into
+  // 30-minute parts when it runs over an hour, sent part by part, saved as a .md file.
+  gemini_transcribe: boolean;
 
   // ── Sync (PocketBase) — device-local, never synced ──
   sync_enabled: boolean;
@@ -128,6 +131,28 @@ export interface Attachment {
   fileUri?: string;
   fileExpires?: number;
   fileKeyTag?: string;
+  duration?: number;   // seconds, when the browser could read it
+  unsaved?: boolean;   // the device refused to store the bytes: sendable until the app closes
+}
+
+// One recording being turned into a transcript (transcribe.ts). Kept on the reply so an
+// interrupted job can carry on from the part it reached.
+export interface TranscriptPart {
+  start: number;       // seconds into the recording
+  end: number;
+  done?: boolean;
+  text?: string;       // kept only while it may still be needed to rebuild the reply
+  flaw?: string;       // why this part's text may be incomplete
+  minor?: boolean;     // the flaw is a suspicion (ended early?), not a known hole
+}
+export interface TranscriptJob {
+  attachmentId: string;
+  name: string;
+  duration: number;    // seconds; 0 when it could not be read
+  parts: TranscriptPart[];
+  model?: string;
+  done?: boolean;      // every part has been through
+  whole?: boolean;     // over an hour but in a format that could not be cut
 }
 
 export interface WebSource {
@@ -141,6 +166,7 @@ export interface MessageVariant {
   attachments?: Attachment[];
   webSources?: WebSource[];
   webSearchQueries?: string[];
+  transcripts?: TranscriptJob[];
   offerDismissed?: boolean;
   createdAt: number;
   error?: string;
@@ -159,6 +185,7 @@ export interface Message {
   attachments?: Attachment[];
   webSources?: WebSource[];
   webSearchQueries?: string[];
+  transcripts?: TranscriptJob[];   // assistant replies produced by transcription mode
   offerDismissed?: boolean;  // user dismissed the "save as document" offer
   createdAt: number;
   error?: string;

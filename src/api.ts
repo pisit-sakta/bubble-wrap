@@ -25,7 +25,7 @@ interface RequestMessage {
 // the length limit or paused arrives as an ordinary successful response — with no error
 // — so unless this is read and shown, half a sentence looks like the whole answer.
 export interface StopInfo {
-  reason: 'refusal' | 'length' | 'paused';
+  reason: 'refusal' | 'length' | 'paused' | 'loop';
   category?: string;      // refusals: which safety check declined (cyber, bio, reasoning_extraction, …)
   explanation?: string;   // refusals: the API's own one-line reason, when it gives one
   requestId?: string;     // what support asks for when a decline looks wrong
@@ -37,7 +37,7 @@ export interface StreamCallbacks {
   onSearch?: (query?: string) => void;
   // Something the user should know about that isn't an error (e.g. images left out).
   onNotice?: (message: string) => void;
-  onDone: (full: { text: string; thinking?: string; sources?: WebSource[]; searched?: boolean; queries?: string[]; stop?: StopInfo }) => void;
+  onDone: (full: { text: string; thinking?: string; sources?: WebSource[]; searched?: boolean; queries?: string[]; stop?: StopInfo; notice?: string }) => void;
   onError: (error: Error) => void;
 }
 
