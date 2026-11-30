@@ -4,11 +4,11 @@ import { fileToAttachment, repairLegacyImages, formatBytes } from './attach';
 import { renderMarkdown, renderMarkdownStreaming } from './markdown';
 import { CLAUDE_MODELS, GEMINI_MODELS, OPENROUTER_GEMINI_MODELS } from './defaults';
 import { applyTheme, applyMode, type ThemePref } from './theme';
-import { streamGemini, geminiReady, activeGeminiModel, fetchGeminiModels, cachedGeminiModels, type GeminiCallbacks } from './gemini';
+import { streamGemini, geminiReady, activeGeminiModel, fetchGeminiModels, cachedGeminiModels, type GeminiCallbacks, type GeminiOptions } from './gemini';
 import { onStatus, getStatus, syncNowManual, startSync, scheduleSync, deleteAllRemote, type SyncStatus } from './sync';
 import type { Attachment, Conversation, Message, Settings } from './types';
-import { getKv, setKv, saveConversation } from './db';
-import { streamTranscription, transcriptFile, clock, partBounds } from './transcribe';
+import { getKv, setKv, saveConversation, dropBlob } from './db';
+import { streamTranscription, transcriptFile, clock, plannedParts, safeStem, WRITEUP_SYSTEM } from './transcribe';
 
 // ─── Helpers ───
 const $ = <T extends Element>(s: string, root: ParentNode = document) => root.querySelector(s) as T | null;
@@ -93,10 +93,12 @@ export function mount(root: HTMLElement) {
     <div class="app-shell">
       <header class="topbar">
         <button class="icon-btn" id="btn-menu" aria-label="Conversations">☰</button>
+        <span class="icon-btn ghost" aria-hidden="true"></span>
         <button class="title" id="btn-model" aria-label="Model & compaction">
           <div class="name" id="app-name">Bubble</div>
           <div class="model" id="model-label"></div>
         </button>
+        <button class="icon-btn" id="btn-transcribe" aria-label="Transcribe a recording" title="Transcribe a recording">🎙</button>
         <button class="icon-btn" id="btn-settings" aria-label="Settings">⚙</button>
       </header>
 
@@ -161,11 +163,20 @@ export function mount(root: HTMLElement) {
         <button class="btn-secondary" id="btn-resync">Sync from ST</button>
       </div>
       <div class="sheet-body" id="sheet-body"></div>
-      <div class="save-bar hidden" id="save-bar">
+      <div class="save-bar hidden" id="save-bar" data-keep>
         <span class="lbl" id="save-bar-label">Unsaved changes</span>
         <button class="btn-secondary" id="btn-discard">Discard</button>
         <button class="btn-primary" id="btn-save">Save changes</button>
       </div>
+    </section>
+
+    <section class="sheet" id="tsheet">
+      <div class="head">
+        <button class="icon-btn" id="btn-close-tsheet" aria-label="Close">✕</button>
+        <h2>Transcribe</h2>
+        <span class="icon-btn ghost" aria-hidden="true"></span>
+      </div>
+      <div class="sheet-body" id="tsheet-body"></div>
     </section>
   `;
 
@@ -193,7 +204,9 @@ export function mount(root: HTMLElement) {
   $<HTMLButtonElement>('#btn-close-drawer')!.addEventListener('click', () => toggleDrawer(false));
   $<HTMLButtonElement>('#btn-settings')!.addEventListener('click', () => { renderSettingsSheet(); toggleSheet(true); });
   $<HTMLButtonElement>('#btn-close-sheet')!.addEventListener('click', closeSheet);
-  $<HTMLButtonElement>('#scrim')!.addEventListener('click', () => { toggleDrawer(false); closeSheet(); });
+  $<HTMLButtonElement>('#scrim')!.addEventListener('click', () => { toggleDrawer(false); toggleTSheet(false); closeSheet(); });
+  $<HTMLButtonElement>('#btn-transcribe')!.addEventListener('click', openTranscribe);
+  $<HTMLButtonElement>('#btn-close-tsheet')!.addEventListener('click', () => toggleTSheet(false));
   $<HTMLButtonElement>('#btn-save')!.addEventListener('click', saveDrafts);
   $<HTMLButtonElement>('#btn-discard')!.addEventListener('click', () => { drafts.clear(); renderSettingsSheet(); toast('Changes discarded'); });
   getKv<PromptHistory>('promptHistory').then(h => { if (h) promptHistory = h; }).catch(() => {});
@@ -377,10 +390,10 @@ function effectiveSystemPrompt(): string {
   if (store.current?.compactionSummary) {
     parts.push(`<previous_conversation_summary>\n${store.current.compactionSummary}\n</previous_conversation_summary>`);
   }
-  if (s.app_mode === 'gemini') {
-    if (s.gemini_system_prompt?.trim()) parts.push(s.gemini_system_prompt.trim());
-    return parts.join('\n\n');
-  }
+  // Gemini chat runs without a standing prompt. (The Claude prompts are written for
+  // Claude, and the transcript instructions belong to the Transcribe page alone — told
+  // "never summarize", a chat would refuse to summarize.)
+  if (s.app_mode === 'gemini') return parts.join('\n\n');
   if (s.system_prompt_enabled && s.system_prompt?.trim()) parts.push(s.system_prompt.trim());
   if (s.userstyle1_enabled && s.userstyle1?.trim()) parts.push(s.userstyle1.trim());
   if (s.userstyle2_enabled && s.userstyle2?.trim()) parts.push(s.userstyle2.trim());
@@ -607,7 +620,7 @@ function renderEmptyState(root: HTMLDivElement) {
       <div>
         <div class="logo">${gem ? '✦' : '🫧'}</div>
         <div class="title">${gem ? 'Gemini mode' : 'Start a conversation'}</div>
-        <div class="sub">${gem ? (store.settings.gemini_transcribe ? 'Attach a recording with + and send. The transcript comes back as a Markdown file, however long the recording. /claude to go back.' : 'Attach a recording with + and get the whole transcript back, however long. /claude to go back.') : 'Anything goes — code, debugging, prose, weird hypotheticals'}</div>
+        <div class="sub">${gem ? 'Chatting with Gemini. For a transcript or meeting minutes from a recording, tap 🎙 up top. /claude to go back.' : 'Anything goes — code, debugging, prose, weird hypotheticals'}</div>
       </div>
     </div>`;
   msgNodes.clear();
@@ -853,6 +866,9 @@ function messageInnerHtml(m: Message, isStreaming: boolean): string {
     transcriptHtml = `<div class="transcript-actions">${
       again ? `<button data-action="transcript-resume" data-mid="${m.id}">${again}</button>` : ''}${
       (m.content || '').trim() ? `<button data-action="transcript-md" data-mid="${m.id}">⬇ Save transcript (.md)</button>` : ''}</div>`;
+  } else if (m.role === 'assistant' && !isStreaming && (m.content || '').trim()) {
+    const list = store.current?.messages || [];
+    if (list[list.indexOf(m) - 1]?.writeup) transcriptHtml = `<div class="transcript-actions"><button data-action="writeup-md" data-mid="${m.id}">⬇ Save summary (.md)</button></div>`;
   }
 
   const thinkingHtml = m.thinking
@@ -875,6 +891,7 @@ function messageInnerHtml(m: Message, isStreaming: boolean): string {
     ? `<span class="save-wrap">
         <button data-action="save-toggle" data-mid="${m.id}">Save ▾</button>
         <span class="save-menu hidden">
+          <button data-action="save-md" data-mid="${m.id}">Markdown</button>
           <button data-action="save-pdf" data-mid="${m.id}">PDF</button>
           <button data-action="save-docx" data-mid="${m.id}">DOCX</button>
           <button data-action="save-html" data-mid="${m.id}">HTML</button>
@@ -1069,6 +1086,9 @@ async function handleMessageAction(action: string, mid: string) {
   } else if (action === 'edit') {
     enterEditMode(msg);
   } else if (action === 'regen') {
+    // Regenerating a transcript from the build before the Transcribe page: keep it a job.
+    const before = c.messages[c.messages.indexOf(msg) - 1];
+    if (msg.transcripts?.length && before?.role === 'user' && !before.transcribe) before.transcribe = { ask: before.content.trim() || undefined };
     if (await store.forkForRegenerate(mid)) {
       // Re-mount the now-empty assistant message before streaming
       renderChat();
@@ -1091,6 +1111,8 @@ async function handleMessageAction(action: string, mid: string) {
     await store.saveCurrent();
   } else if (action === 'transcript-md') {
     saveTranscript(msg);
+  } else if (action === 'writeup-md') {
+    saveWriteup(msg);
   } else if (action === 'transcript-resume') {
     if (store.streaming) { toast('Still working on a reply — stop that one first'); return; }
     await streamAndAppend(mid, { resume: true });
@@ -1104,6 +1126,7 @@ async function saveReplyAs(fmt: string, msg: Message) {
   const md = msg.content || '';
   if (!md.trim()) { toast('Nothing to save in this reply', 'info'); return; }
   const title = store.current?.title || 'bubble-reply';
+  if (fmt === 'md') { deliver({ name: `${safeStem(title)}.md`, text: `${md.trim()}\n` }, false); return; }
   try {
     const ex = await import('./export-doc');
     if (fmt === 'pdf') { ex.saveReplyAsPdf(md, title); }
@@ -1159,11 +1182,11 @@ function enterEditMode(m: Message) {
 // A reply the API declined, cut short or paused comes back as a normal success, so say
 // what happened on the message itself — otherwise half a sentence (or nothing at all)
 // looks like the whole answer.
-function describeStop(stop: StopInfo, hasText: boolean): string {
+function describeStop(stop: StopInfo, hasText: boolean, gemini = store.settings.app_mode === 'gemini'): string {
   if (stop.reason === 'loop') {
     return 'Stopped — the model got stuck repeating the same passage, so Bubble cut it off rather than let it run to the limit. The repeated part is at the end; send "continue from [the last good timestamp]" or regenerate.';
   }
-  if (store.settings.app_mode === 'gemini') {
+  if (gemini) {
     if (stop.reason === 'length') {
       return hasText
         ? 'Stopped — this reply was extended as many times as Bubble allows. Send "continue" to keep going.'
@@ -1215,6 +1238,13 @@ async function onSendOrCancel() {
     await setMode(cmd === '/gemini' ? 'gemini' : 'claude');
     return;
   }
+  if (cmd === '/transcribe' && pendingAttachments.length === 0) {
+    ta.value = '';
+    autoGrow(ta);
+    updateSendBtn();
+    openTranscribe();
+    return;
+  }
   if (text === '/compact' && pendingAttachments.length === 0) {
     ta.value = '';
     autoGrow(ta);
@@ -1259,11 +1289,24 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
   if (!store.current) return;
   const s = store.settings;
   const gem = s.app_mode === 'gemini';
-  if (gem && !geminiReady(s)) {
+  // The turn being answered decides who answers it. A transcription job, and the write-up
+  // that follows one, always go to Gemini at full thinking effort — whatever engine the
+  // app is in. Everything else goes to that engine.
+  const all = store.current.messages;
+  const at = reuseAssistantId ? all.findIndex(m => m.id === reuseAssistantId) : all.length;
+  const turn = at > 0 ? all[at - 1] : undefined;
+  const recording = turn?.role === 'user' && !!turn.attachments?.some(a => a.kind === 'media');
+  // A job begun in the build where a recording attached in Gemini chat was transcribed on
+  // the spot. What was typed with it was the request for the final document.
+  if (recording && !turn!.transcribe && opts.resume && all[at]?.transcripts?.length) turn!.transcribe = { ask: turn!.content.trim() || undefined };
+  const transcribing = recording && !!turn!.transcribe;
+  const writingUp = !transcribing && turn?.role === 'user' && !!turn.writeup;
+  const viaGemini = gem || transcribing || writingUp;
+  if (viaGemini && !geminiReady(s)) {
     toast('Paste your API key in Settings → Gemini first', 'error');
     return;
   }
-  if (!gem && (!s.reverse_proxy || !s.proxy_password)) {
+  if (!viaGemini && (!s.reverse_proxy || !s.proxy_password)) {
     toast('Set the proxy URL + password in Settings first', 'error');
     return;
   }
@@ -1290,8 +1333,11 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
   stickToBottom = false;
   updateSendBtn();
   abortCtrl = new AbortController();
+  const stopSignal = abortCtrl.signal;
 
-  const systemPrompt = store.current.systemPromptOverride ?? effectiveSystemPrompt();
+  const systemPrompt = transcribing ? (s.gemini_system_prompt || '')
+    : writingUp ? WRITEUP_SYSTEM
+    : store.current.systemPromptOverride ?? effectiveSystemPrompt();
   const idx = store.current.messages.findIndex(m => m.id === asstId);
   const historyForApi = idx === -1 ? store.current.messages : store.current.messages.slice(0, idx);
 
@@ -1368,13 +1414,11 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
     }
     chip.textContent = text;
   };
-  // Transcription mode: a recording attached to the turn being answered is not a question
-  // with a file, it is a job — cut into parts, sent one by one, stitched (transcribe.ts).
-  const turn = historyForApi[historyForApi.length - 1];
-  const transcribing = gem && s.gemini_transcribe && turn?.role === 'user' && !!turn.attachments?.some(a => a.kind === 'media');
   const earlierJobs = resumed?.transcripts;
+  const deep: GeminiOptions = { thinking: 'max' };
   const engine: (st: Settings, h: Message[], sp: string, cb: GeminiCallbacks, sig?: AbortSignal) => Promise<void> = transcribing
-    ? (st, h, sp, cb, sig) => streamTranscription(st, h, sp, cb, sig, earlierJobs)
+    ? (st, h, sp, cb, sig) => streamTranscription(st, h, sp, cb, sig, earlierJobs, deep)
+    : writingUp ? (st, h, sp, cb, sig) => streamGemini(st, h, sp, cb, sig, deep)
     : gem ? streamGemini : streamChat;
   await engine(
     s,
@@ -1419,8 +1463,8 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
           if (notice) {
             store.current!.messages[i].error = notice;
           } else if (stop && (stop.reason !== 'refusal' || store.settings.show_decline_notices)) {
-            store.current!.messages[i].error = describeStop(stop, !!accText);
-          } else if (gem && !stop && !transcribing) {
+            store.current!.messages[i].error = describeStop(stop, !!accText, viaGemini);
+          } else if (gem && !stop && !transcribing && !writingUp) {
             const recording = historyForApi[historyForApi.length - 1]?.attachments?.find(a => a.kind === 'media');
             const note = shortTranscriptNote(accText, recording);
             if (note) store.current!.messages[i].error = note;
@@ -1449,9 +1493,18 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
         scheduleSync(0);
         buzz(4);
         scrollToBottomSoon();
-        // A finished transcript is handed over as a file without being asked for.
+        // What was asked for is handed over as a file without being asked again: the
+        // write-up if one was wanted, otherwise the transcript. (One file, not two: a
+        // browser lets a page start one download by itself and then begins asking.)
         const finished = i !== -1 ? store.current!.messages[i] : undefined;
-        if (transcribing && finished?.transcripts?.length && finished.transcripts.every(j => j.done) && finished.content.trim()) saveTranscript(finished, true);
+        if (transcribing && finished?.transcripts?.length && finished.transcripts.every(j => j.done) && finished.content.trim()) {
+          const ask = turn!.transcribe?.ask?.trim();
+          const isLast = store.current!.messages[store.current!.messages.length - 1]?.id === asstId;
+          if (ask && isLast) setTimeout(() => { writeUp(ask); }, 0);
+          else saveTranscript(finished, true);
+        } else if (writingUp && finished && !stop && !stopSignal.aborted && finished.content.trim()) {
+          saveWriteup(finished, true);
+        }
       },
       onError: async (err) => {
         // Kill any pending streaming flush so it can't overwrite the error render.
@@ -1466,6 +1519,9 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
           store.current!.messages[i].error = err.message;
         }
         updateSendBtn();
+        // A regenerate that fails is still an attempt: file it as one. Left out, the
+        // reply pointed at a variant that didn't exist and its counter read "4 / 3".
+        if (reuseAssistantId) await store.finalizeRegenVariant(asstId);
         renderChat();
         store.current!.updatedAt = Date.now();
         await store.saveCurrent();
@@ -1490,13 +1546,9 @@ async function onFilesPicked(e: Event) {
   const failed: string[] = [];
   for (const f of files) {   // one at a time — decoding several big photos at once can exhaust a phone
     try {
-      const gemini = store.settings.app_mode === 'gemini';
-      const att = await fileToAttachment(f, { media: gemini, transcribe: gemini && store.settings.gemini_transcribe });
+      const att = await fileToAttachment(f, { media: store.settings.app_mode === 'gemini' });
       pendingAttachments.push(att);
-      if (att.kind === 'media' && gemini && store.settings.gemini_transcribe && att.duration) {
-        const parts = partBounds(att.duration).length - 1;
-        toast(`${att.name} — ${clock(att.duration)}${parts > 1 ? `, will go in ${parts} parts` : ''}`);
-      }
+      if (att.kind === 'media') toast(`${att.name}${att.duration ? ` (${clock(att.duration)})` : ''} will go whole, with your message. For a transcript or minutes, use 🎙 up top.`);
       if (att.unsaved) toast(`${att.name} is too big for this device to keep a copy — it will still send, as long as Bubble stays open.`);
     } catch (e) {
       failed.push(`${f.name || 'file'}: ${(e as Error).message || 'could not be read.'}`);
@@ -1521,6 +1573,8 @@ function renderAttachments() {
     el.addEventListener('click', (e) => {
       e.stopPropagation();
       const id = el.dataset.x!;
+      const gone = pendingAttachments.find(a => a.id === id);
+      if (gone?.kind === 'media') dropBlob(id).catch(() => {});   // its bytes were stored when it was picked
       pendingAttachments = pendingAttachments.filter(a => a.id !== id);
       renderAttachments();
       updateSendBtn();
@@ -1529,12 +1583,11 @@ function renderAttachments() {
 }
 
 // ─── Export / Import ───
-// The transcript as a Markdown file. `auto` = nobody tapped anything (a job just ended):
-// a download started while the app is in the background is silently dropped by browsers,
-// so that one waits until the app is being looked at again.
-function saveTranscript(m: Message, auto = false) {
+// Hand a finished document over as a file. `auto` = nobody tapped anything (a job just
+// ended): a download started while the app is in the background is silently dropped by
+// browsers, so that one waits until the app is being looked at again.
+function deliver(file: { name: string; text: string }, auto: boolean) {
   const go = () => {
-    const file = transcriptFile(m);
     downloadFile(file.name, file.text, 'text/markdown;charset=utf-8');
     toast(`Saved “${file.name}” ✓`);
   };
@@ -1545,6 +1598,31 @@ function saveTranscript(m: Message, auto = false) {
     go();
   };
   document.addEventListener('visibilitychange', whenBack);
+}
+function saveTranscript(m: Message, auto = false) {
+  deliver(transcriptFile(m), auto);
+}
+// The document written from a transcript, named after the recording it came from.
+function saveWriteup(m: Message, auto = false) {
+  const list = store.current?.messages || [];
+  let source = store.current?.title || 'recording';
+  for (let k = list.indexOf(m) - 1; k >= 0; k--) {
+    const job = list[k].transcripts?.[0];
+    if (job) { source = job.name; break; }
+  }
+  deliver({ name: `${safeStem(source)} summary.md`, text: `${(m.content || '').trim()}\n` }, auto);
+}
+
+// The second half of a job: the request for a document, sent as the next message once
+// the transcript above it is complete. From there it is an ordinary turn — it can be
+// edited, regenerated, followed up — except that Gemini answers it, thinking as hard
+// as it can.
+async function writeUp(ask: string) {
+  await streamSettled;
+  if (store.streaming || !store.current) return;
+  await store.appendMessage({ id: newId(), role: 'user', content: ask, createdAt: Date.now(), writeup: true });
+  renderChat();
+  await streamAndAppend();
 }
 
 function downloadFile(filename: string, content: string, mime: string) {
@@ -1658,6 +1736,157 @@ async function importJSONFile(file: File) {
 }
 
 // ─── Sheet / settings ───
+// ─── The Transcribe page (🎙, or /transcribe) ───
+// A recording goes in; a transcript comes out, and — if asked for — a document written
+// from it (minutes, a summary, a translation). The page only gathers the pieces: the job
+// then runs as a chat, where it can be watched, stopped, resumed and followed up on, and
+// where the chat list doubles as the list of past jobs.
+let tFiles: Attachment[] = [];
+let tReading = 0;
+
+function toggleTSheet(open: boolean) {
+  $('#tsheet')!.classList.toggle('open', open);
+  $('#scrim')!.classList.toggle('open', open);
+}
+
+function openTranscribe() {
+  renderTranscribePage();
+  toggleTSheet(true);
+  // The model menu comes from the service; fetch it if this is the first look.
+  if (!geminiModels.length) loadGeminiModels(true).then(() => renderTModel()).catch(() => {});
+}
+
+function renderTranscribePage() {
+  const body = $<HTMLDivElement>('#tsheet-body')!;
+  const s = store.settings;
+  const orr = s.gemini_source === 'openrouter';
+  // What is typed in the boxes outlives a redraw of the page.
+  const ask = $<HTMLTextAreaElement>('#t-ask')?.value ?? s.transcribe_prompt;
+  const notes = $<HTMLTextAreaElement>('#t-notes')?.value ?? s.transcribe_notes;
+  body.innerHTML = `
+    <div class="sect">
+      <h3>Recording</h3>
+      <div class="group">
+        <div class="field">
+          <div id="t-files"></div>
+          <button class="btn-secondary" id="t-pick">＋ Choose a recording</button>
+          <input type="file" id="t-file" multiple accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.ogg,.opus,.flac,.aiff,.amr,.mp4,.mov,.webm,.mkv" hidden />
+          <div class="desc">MP3, WAV, M4A or MP4, any length. A long recording is cut into parts at pauses, sent part by part and stitched back together.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sect">
+      <h3>Model</h3>
+      <div class="group">
+        ${field('Gemini model', `Through ${orr ? 'OpenRouter' : 'Google'}. Thinking effort on this page is always the model's maximum.`, `<div style="display:flex;gap:8px;align-items:center"><div style="flex:1;min-width:0" id="t-model-slot"></div><button class="btn-secondary" id="t-refresh">Refresh</button></div>`)}
+        ${geminiReady(s) ? '' : `<div class="field"><div class="desc" style="color:var(--danger)">No ${orr ? 'OpenRouter' : 'Gemini'} API key saved yet.</div><button class="btn-secondary" id="t-settings">Open Settings</button></div>`}
+      </div>
+    </div>
+
+    <div class="sect">
+      <h3>What you want back</h3>
+      <div class="group">
+        ${field('Write-up (optional)', 'Leave empty for the transcript alone. Otherwise the whole recording is transcribed first, and this is then applied once to all of it — so minutes come out as one document, not one per part. Remembered for next time.', `<textarea id="t-ask" rows="4" placeholder="e.g. Write meeting minutes (สรุป/บันทึกการประชุม) in Thai, headed 25/11/2026: attendees, what was discussed, decisions, action items.">${escHtml(ask)}</textarea>`)}
+        ${field('Names and terms (optional)', 'People, companies, jargon — anything the transcript should spell right.', `<textarea id="t-notes" rows="2" placeholder="e.g. Khun Somchai (CFO), Anna, Project Lotus, EBITDA">${escHtml(notes)}</textarea>`)}
+      </div>
+    </div>
+
+    <div class="sect">
+      <button class="btn-primary" id="t-start" style="width:100%;padding:13px 16px">Start</button>
+      <div style="text-align:center;margin-top:10px;font-size:12px;line-height:1.5;color:var(--text-faint)">Keep Bubble open while it works. If it stops for any reason, a Resume button carries on from the part it reached.</div>
+    </div>
+  `;
+  renderTFiles();
+  renderTModel();
+  const input = $<HTMLInputElement>('#t-file')!;
+  $<HTMLButtonElement>('#t-pick')!.addEventListener('click', () => input.click());
+  input.addEventListener('change', async () => {
+    const files = Array.from(input.files || []);
+    input.value = '';
+    tReading += files.length;
+    renderTFiles();
+    for (const f of files) {
+      try {
+        const att = await fileToAttachment(f, { media: true, transcribe: true });
+        if (att.kind !== 'media') throw new Error('that is not an audio or video file.');
+        tFiles.push(att);
+        if (att.unsaved) toast(`${att.name} is too big for this device to keep a copy — it will still go, as long as Bubble stays open.`);
+      } catch (e) {
+        toast(`Couldn't use ${f.name || 'that file'}: ${(e as Error).message || 'it could not be read.'}`, 'error');
+      }
+      tReading--;
+      renderTFiles();
+    }
+  });
+  $<HTMLButtonElement>('#t-refresh')!.addEventListener('click', async () => {
+    try {
+      await loadGeminiModels(true);
+      renderTModel();
+      toast(geminiModels.length ? `${geminiModels.length} models loaded ✓` : 'The service returned no Gemini models', geminiModels.length ? 'info' : 'error');
+    } catch (e) { toast((e as Error).message, 'error'); }
+  });
+  $<HTMLButtonElement>('#t-settings')?.addEventListener('click', () => { toggleTSheet(false); renderSettingsSheet(); toggleSheet(true); });
+  $<HTMLButtonElement>('#t-start')!.addEventListener('click', startTranscribe);
+}
+
+// The model menu: Gemini models only, and the same choice Gemini chat uses.
+function renderTModel() {
+  const slot = $<HTMLDivElement>('#t-model-slot');
+  if (!slot) return;
+  const current = activeGeminiModel(store.settings);
+  const options = geminiModelOptions();
+  slot.innerHTML = `<select id="t-model">${(options.includes(current) ? options : [current, ...options]).map(o => `<option value="${escHtml(o)}" ${o === current ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+  slot.querySelector('select')!.addEventListener('change', async (e) => {
+    await store.updateSettings({ [geminiModelKey()]: (e.target as HTMLSelectElement).value } as any);
+    buzz();
+  });
+}
+
+function renderTFiles() {
+  const root = $<HTMLDivElement>('#t-files');
+  if (!root) return;
+  const inline = store.settings.gemini_source === 'openrouter';
+  root.innerHTML = tFiles.map(a => {
+    const parts = plannedParts(a, inline);
+    const facts = [a.duration ? clock(a.duration) : '', a.duration ? (parts > 1 ? `${parts} parts` : 'one piece') : '', formatBytes(a.size)].filter(Boolean).join(' · ');
+    return `<div class="t-file"><span>${a.mime.startsWith('video/') ? '🎬' : '🎧'}</span><span class="name">${escHtml(a.name)}</span><span class="facts">${facts}</span><button class="x" data-tx="${a.id}" aria-label="Remove">✕</button></div>`;
+  }).join('') + '<div class="t-file busy"><span class="spin"></span><span class="name">Reading the recording…</span></div>'.repeat(tReading);
+  root.querySelectorAll<HTMLButtonElement>('[data-tx]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      dropBlob(btn.dataset.tx!).catch(() => {});
+      tFiles = tFiles.filter(a => a.id !== btn.dataset.tx);
+      renderTFiles();
+    });
+  });
+  const pick = $<HTMLButtonElement>('#t-pick');
+  if (pick) pick.textContent = tFiles.length || tReading ? '＋ Add another' : '＋ Choose a recording';
+}
+
+async function startTranscribe() {
+  if (replyInFlight()) return;
+  if (tReading) { toast('Still reading the recording — one moment…'); return; }
+  if (!tFiles.length) { toast('Choose a recording first'); return; }
+  if (!geminiReady(store.settings)) { toast('Paste your API key in Settings → Gemini first', 'error'); return; }
+  const ask = ($<HTMLTextAreaElement>('#t-ask')?.value || '').trim();
+  const notes = ($<HTMLTextAreaElement>('#t-notes')?.value || '').trim();
+  await store.updateSettings({ transcribe_prompt: ask, transcribe_notes: notes });
+  toggleTSheet(false);
+  // Each job is its own chat, named after the recording.
+  if (!store.current || store.current.messages.length) await store.newConversation();
+  const recordings = tFiles;
+  tFiles = [];
+  await store.appendMessage({
+    id: newId(), role: 'user', content: notes, attachments: recordings, createdAt: Date.now(),
+    transcribe: { notes: notes || undefined, ask: ask || undefined },
+  });
+  store.current!.title = (recordings.length > 1 ? `${recordings[0].name} + ${recordings.length - 1} more` : recordings[0].name).slice(0, 60);
+  await store.saveCurrent();
+  renderChat();
+  buzz();
+  await streamAndAppend();
+}
+
 function toggleSheet(open: boolean) {
   $('#sheet')!.classList.toggle('open', open);
   $('#scrim')!.classList.toggle('open', open);
@@ -1791,8 +2020,7 @@ function renderSettingsSheet() {
           : field('Gemini API URL', 'Already filled in — leave it unless you know you need another.', textInput('gemini_url', s.gemini_url, 'url', NO_MANGLE + ' placeholder="https://generativelanguage.googleapis.com/v1beta"'))
             + field('Gemini API key', 'From aistudio.google.com → Get API key. Stays on this device.', textInput('gemini_api_key', s.gemini_api_key, 'text', NO_MANGLE + ' placeholder="AIzaSy…"'))}
         ${field('Model', 'Refresh pulls the current list from the service, newest first.', `<div style="display:flex;gap:8px;align-items:center"><div style="flex:1;min-width:0" id="gmodel-slot">${selectControl(geminiModelKey(), activeGeminiModel(s), geminiModelOptions())}</div><button class="btn-secondary" id="set-gmodels">Refresh</button></div>`)}
-        ${rowField('Transcription mode', 'A recording you attach is transcribed and saved as a Markdown file. Over an hour, it is cut into 30-minute parts at pauses, sent one after another, and stitched back together. Off = the recording is sent whole, with your message, like any attachment.', toggleControl('gemini_transcribe', s.gemini_transcribe))}
-        ${field('Instructions', 'Sent with every Gemini request (your Claude prompts are not). Output length is not a setting here: every reply gets the model\'s full allowance and is continued automatically past it.', textAreaInput('gemini_system_prompt', s.gemini_system_prompt, 5))}
+        ${field('Transcript instructions', 'How 🎙 Transcribe writes a transcript: speakers, timestamps, how literal. Not used when chatting with Gemini.', textAreaInput('gemini_system_prompt', s.gemini_system_prompt, 5))}
       </div>
     </div>
 

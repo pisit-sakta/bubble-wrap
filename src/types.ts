@@ -96,9 +96,9 @@ export interface Settings {
   openrouter_api_key: string;     // sk-or-v1-…
   openrouter_model: string;       // google/gemini-…
   gemini_system_prompt: string;   // instructions used in Gemini mode instead of the Claude prompts
-  // Transcription mode: an attached recording becomes a transcript document — cut into
-  // 30-minute parts when it runs over an hour, sent part by part, saved as a .md file.
-  gemini_transcribe: boolean;
+  // The Transcribe page remembers what was last asked for.
+  transcribe_prompt: string;      // what to write from the transcript (minutes, a summary…); empty = transcript only
+  transcribe_notes: string;       // names and terms for the transcriber
 
   // ── Sync (PocketBase) — device-local, never synced ──
   sync_enabled: boolean;
@@ -132,6 +132,7 @@ export interface Attachment {
   fileExpires?: number;
   fileKeyTag?: string;
   duration?: number;   // seconds, when the browser could read it
+  bytesPerSecond?: number;   // of the parts it would be cut into, when it can be cut
   unsaved?: boolean;   // the device refused to store the bytes: sendable until the app closes
 }
 
@@ -185,7 +186,14 @@ export interface Message {
   attachments?: Attachment[];
   webSources?: WebSource[];
   webSearchQueries?: string[];
-  transcripts?: TranscriptJob[];   // assistant replies produced by transcription mode
+  transcripts?: TranscriptJob[];   // assistant replies produced by the Transcribe page
+  // On a user turn: its recordings are a transcription job (the Transcribe page made it).
+  // `notes` go to the transcriber with every part; `ask`, if any, is sent as the next
+  // message once the transcript is complete, to have a document written from it.
+  transcribe?: { notes?: string; ask?: string };
+  // On a user turn: asks for that document. Answered by Gemini at full thinking effort,
+  // whichever engine the chat is otherwise using.
+  writeup?: boolean;
   offerDismissed?: boolean;  // user dismissed the "save as document" offer
   createdAt: number;
   error?: string;

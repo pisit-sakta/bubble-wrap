@@ -40,7 +40,7 @@ export async function fileToAttachment(file: File, opts: { media?: boolean; tran
     ? (MEDIA_MIME[claimed] || claimed)
     : claimed === 'application/octet-stream' ? sniffAudioType(head) : null;
   if (media) {
-    if (!opts.media) throw new Error('audio and video only work in Gemini mode — type /gemini to switch.');
+    if (!opts.media) throw new Error('recordings go through 🎙 Transcribe (top bar), or Gemini mode (/gemini).');
     if (!file.size) throw new Error('the file is empty (0 bytes) — the recording may not have finished saving.');
     // In transcription mode the file's own index says exactly how long it runs, and whether
     // it can be cut into parts. A file that can is never uploaded whole, so Google's 2 GB
@@ -49,7 +49,7 @@ export async function fileToAttachment(file: File, opts: { media?: boolean; tran
     if (!plan && file.size > 2 * 1024 * 1024 * 1024) throw new Error(`it is ${formatBytes(file.size)}; Google accepts recordings up to 2 GB. Export it as MP3 or M4A to shrink it.`);
     const duration = plan?.duration ?? await mediaDuration(file);
     const stored = await putBlob(id, file);
-    return { ...base, mime: media, kind: 'media', duration, ...(stored ? {} : { unsaved: true }) } as Attachment;
+    return { ...base, mime: media, kind: 'media', duration, bytesPerSecond: plan?.bytesPerSecond, ...(stored ? {} : { unsaved: true }) } as Attachment;
   }
 
   const isSvg = claimed === 'image/svg+xml' || (claimed === 'application/octet-stream' && looksLikeSvg(head));

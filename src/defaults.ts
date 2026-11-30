@@ -95,7 +95,8 @@ export const DEFAULT_SETTINGS: Settings = {
     'Label speakers (Speaker 1, Speaker 2, or names once they are said) and put a [mm:ss] timestamp at each change of speaker. ' +
     'Never summarize, skip, condense or stop early, however long the recording is — the full transcript is the deliverable.',
 
-  gemini_transcribe: true,
+  transcribe_prompt: '',
+  transcribe_notes: '',
 
   // Sync (device-local)
   sync_enabled: false,
