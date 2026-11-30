@@ -128,6 +128,8 @@ export interface Attachment {
   fileUri?: string;
   fileExpires?: number;
   fileKeyTag?: string;
+  duration?: number;   // seconds, when the browser could read it
+  unsaved?: boolean;   // the device refused to store the bytes: sendable until the app closes
 }
 
 export interface WebSource {

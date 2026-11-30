@@ -7,7 +7,7 @@ import { applyTheme, applyMode, type ThemePref } from './theme';
 import { streamGemini, geminiReady, activeGeminiModel, fetchGeminiModels, cachedGeminiModels, type GeminiCallbacks } from './gemini';
 import { onStatus, getStatus, syncNowManual, startSync, scheduleSync, deleteAllRemote, type SyncStatus } from './sync';
 import type { Attachment, Conversation, Message, Settings } from './types';
-import { getKv, setKv } from './db';
+import { getKv, setKv, saveConversation } from './db';
 
 // ─── Helpers ───
 const $ = <T extends Element>(s: string, root: ParentNode = document) => root.querySelector(s) as T | null;
@@ -24,9 +24,47 @@ let streamSettled: Promise<void> = Promise.resolve();
 function settling<T extends StreamCallbacks>(cb: T, settle: () => void): T {
   return {
     ...cb,
-    onDone: async (full) => { try { await cb.onDone(full); } finally { settle(); } },
-    onError: async (err) => { try { await cb.onError(err); } finally { settle(); } },
+    onDone: async (full) => { try { await cb.onDone(full); } finally { keepAwake(false); settle(); } },
+    onError: async (err) => { try { await cb.onError(err); } finally { keepAwake(false); settle(); } },
   };
+}
+
+// While a reply is in flight the screen is kept on. A phone that locks itself suspends
+// the page, and with it a half-hour upload or transcript. Not every browser has this;
+// where it is missing nothing changes.
+let wakeLock: { release: () => Promise<void> } | null = null;
+let wantAwake = false;
+async function keepAwake(on: boolean) {
+  wantAwake = on;
+  try {
+    if (on && !wakeLock) {
+      wakeLock = await (navigator as any).wakeLock?.request('screen') ?? null;
+      (wakeLock as any)?.addEventListener?.('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      const w = wakeLock; wakeLock = null; await w.release();
+    }
+  } catch { /* denied (battery saver) or unsupported */ }
+}
+// The browser drops the lock whenever the app leaves the foreground; take it back on return.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && wantAwake) keepAwake(true); });
+
+const clock = (sec: number) => {
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
+};
+// Did a transcript stop well short of its recording? Compares the last timestamp written
+// with the recording's length. Only speaks up when it is clear-cut: a known length, a
+// transcript that uses timestamps throughout, and the last one under 80% of the way in.
+function shortTranscriptNote(text: string, recording?: Attachment): string | null {
+  const total = recording?.duration;
+  if (!total || total < 180) return null;
+  const stamps = [...text.matchAll(/(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])/g)]
+    .map(m => Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]))
+    .filter(t => t <= total * 1.05);
+  if (stamps.length < 4) return null;
+  const last = Math.max(...stamps);
+  if (last >= total * 0.8) return null;
+  return `Check the ending: the last timestamp here is ${clock(last)}, but the recording runs ${clock(total)}. If the transcript stopped early, send: continue from ${clock(last)}`;
 }
 
 let toastTimer: number | null = null;
@@ -1100,6 +1138,9 @@ function enterEditMode(m: Message) {
 // what happened on the message itself — otherwise half a sentence (or nothing at all)
 // looks like the whole answer.
 function describeStop(stop: StopInfo, hasText: boolean): string {
+  if (stop.reason === 'loop') {
+    return 'Stopped — the model got stuck repeating the same passage, so Bubble cut it off rather than let it run to the limit. The repeated part is at the end; send "continue from [the last good timestamp]" or regenerate.';
+  }
   if (store.settings.app_mode === 'gemini') {
     if (stop.reason === 'length') {
       return hasText
@@ -1207,6 +1248,7 @@ async function streamAndAppend(reuseAssistantId?: string) {
   }
 
   store.streaming = true;
+  keepAwake(true);
   streamingMsgId = asstId;
   // Anchor the new turn at the TOP of the viewport (claude.ai-style) and DON'T follow
   // the streaming text down — that drag-the-screen feeling was the bottom-pinning below.
@@ -1242,6 +1284,7 @@ async function streamAndAppend(reuseAssistantId?: string) {
   // Throttled DOM updates: at most one per animation frame
   let dirty = false;
   let raf: number | null = null;
+  let lastSaved = Date.now();
   const flush = () => {
     raf = null;
     if (!dirty) return;
@@ -1252,6 +1295,13 @@ async function streamAndAppend(reuseAssistantId?: string) {
       store.current!.messages[i].content = accText;
       store.current!.messages[i].thinking = accThinking || undefined;
       if (el) updateStreamingBody(el, store.current!.messages[i]);
+    }
+    // Write the reply-so-far to disk every half minute. If the app is killed forty
+    // minutes into a transcript, those forty minutes are still in the chat afterwards.
+    // (Straight to the database: no sync push, no re-render, for an unfinished reply.)
+    if (Date.now() - lastSaved > 30_000) {
+      lastSaved = Date.now();
+      saveConversation(store.current!).catch(() => {});
     }
     // Deliberately NO auto-scroll here: following the streaming text dragged the
     // viewport down. The new turn is anchored at the top once (scrollMsgToTop on send);
@@ -1318,6 +1368,10 @@ async function streamAndAppend(reuseAssistantId?: string) {
           // paused reply is always explained.
           if (stop && (stop.reason !== 'refusal' || store.settings.show_decline_notices)) {
             store.current!.messages[i].error = describeStop(stop, !!accText);
+          } else if (gem && !stop) {
+            const recording = historyForApi[historyForApi.length - 1]?.attachments?.find(a => a.kind === 'media');
+            const note = shortTranscriptNote(accText, recording);
+            if (note) store.current!.messages[i].error = note;
           }
         }
         store.streaming = false;
@@ -1381,7 +1435,9 @@ async function onFilesPicked(e: Event) {
   const failed: string[] = [];
   for (const f of files) {   // one at a time — decoding several big photos at once can exhaust a phone
     try {
-      pendingAttachments.push(await fileToAttachment(f, { media: store.settings.app_mode === 'gemini' }));
+      const att = await fileToAttachment(f, { media: store.settings.app_mode === 'gemini' });
+      pendingAttachments.push(att);
+      if (att.unsaved) toast(`${att.name} is too big for this device to keep a copy — it will still send, as long as Bubble stays open.`);
     } catch (e) {
       failed.push(`${f.name || 'file'}: ${(e as Error).message || 'could not be read.'}`);
     }

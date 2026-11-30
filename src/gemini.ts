@@ -46,6 +46,40 @@ export function activeGeminiModel(s: Settings): string {
   return s.gemini_source === 'openrouter' ? s.openrouter_model : s.gemini_model;
 }
 
+// Errors worth trying again: the connection dropped, or the service said "busy".
+class Retryable extends Error {}
+const isAbort = (e: unknown) => (e as Error)?.name === 'AbortError';
+const isRetryable = (e: unknown) => e instanceof Retryable || (e instanceof TypeError && !isAbort(e));   // fetch reports network failures as TypeError
+const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const BACKOFF = [2, 5, 10, 20, 30];   // seconds
+
+function sleep(seconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'));
+    const t = setTimeout(resolve, seconds * 1000);
+    signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+  });
+}
+
+// fetch that rides out a busy service or a dropped connection: waits, says so, tries again.
+async function sturdyFetch(what: string, make: () => Promise<Response>, cb: GeminiCallbacks, signal?: AbortSignal): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    let problem: string;
+    try {
+      const resp = await make();
+      if (resp.ok || !RETRY_STATUS.has(resp.status)) return resp;
+      if (attempt >= BACKOFF.length) return resp;   // out of patience: let the caller report it
+      problem = resp.status === 429 ? 'rate limit reached' : `the service is busy (HTTP ${resp.status})`;
+      resp.body?.cancel().catch(() => {});
+    } catch (e) {
+      if (isAbort(e) || !(e instanceof TypeError) || attempt >= BACKOFF.length) throw e;
+      problem = 'connection lost';
+    }
+    cb.onStatus?.(`↻ ${what}: ${problem} — trying again in ${BACKOFF[attempt]}s…`);
+    await sleep(BACKOFF[attempt], signal);
+  }
+}
+
 async function failure(resp: Response, what: string): Promise<Error> {
   const raw = await resp.text().catch(() => '');
   let msg = raw.slice(0, 400);
@@ -95,11 +129,8 @@ async function waitUntilUsable(base: string, key: string, file: any, a: Attachme
   for (let i = 0; file?.state === 'PROCESSING'; i++) {
     if (i > 300) throw new Error(`Google is still processing "${a.name}" after 10 minutes — try sending again shortly.`);
     cb.onStatus?.(`⏳ Google is processing ${a.name}…`);
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(resolve, 2000);
-      signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
-    });
-    const resp = await fetch(`${base}/${file.name}`, { headers: { 'x-goog-api-key': key }, signal });
+    await sleep(2, signal);
+    const resp = await sturdyFetch(`Checking ${a.name}`, () => fetch(`${base}/${file.name}`, { headers: { 'x-goog-api-key': key }, signal }), cb, signal);
     if (!resp.ok) throw await failure(resp, `Checking "${a.name}"`);
     file = await resp.json();
   }
@@ -108,54 +139,130 @@ async function waitUntilUsable(base: string, key: string, file: any, a: Attachme
   return file;
 }
 
+// Sent in pieces, so a dropped connection costs one piece rather than the whole file,
+// and so there is real progress to show. 8 MB is the unit Google's own clients use.
+const UPLOAD_CHUNK = 8 * 1024 * 1024;
+
 async function uploadToGoogle(s: Settings, a: Attachment, blob: Blob, cb: GeminiCallbacks, signal?: AbortSignal): Promise<void> {
   const base = trimUrl(s.gemini_url);
   const key = s.gemini_api_key.trim();
   const u = new URL(base);
   const uploadUrl = `${u.origin}/upload${u.pathname}/files`;
   const meta = JSON.stringify({ file: { displayName: a.name.slice(0, 200) } });
-  cb.onStatus?.(`⬆ Uploading ${a.name} (${mb(blob.size)})…`);
+  const progress = (done: number) => cb.onStatus?.(`⬆ Uploading ${a.name} — ${blob.size > UPLOAD_CHUNK ? `${Math.floor((done / blob.size) * 100)}% of ` : ''}${mb(blob.size)}…`);
 
-  let resp: Response | null = null;
   // Resumable protocol, as Google documents it: announce the file, get a one-off upload
   // address back in a response header, send the bytes there.
-  const start = await fetch(uploadUrl, {
-    method: 'POST',
-    headers: {
-      'x-goog-api-key': key,
-      'X-Goog-Upload-Protocol': 'resumable',
-      'X-Goog-Upload-Command': 'start',
-      'X-Goog-Upload-Header-Content-Length': String(blob.size),
-      'X-Goog-Upload-Header-Content-Type': a.mime,
-      'Content-Type': 'application/json',
-    },
-    body: meta,
-    signal,
-  });
-  if (!start.ok) throw await failure(start, `Uploading "${a.name}"`);
-  const session = start.headers.get('x-goog-upload-url');
-  if (session) {
-    resp = await fetch(session, {
+  const openSession = async (): Promise<string | null> => {
+    const start = await sturdyFetch(`Uploading ${a.name}`, () => fetch(uploadUrl, {
       method: 'POST',
-      headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
-      body: blob,
+      headers: {
+        'x-goog-api-key': key,
+        'X-Goog-Upload-Protocol': 'resumable',
+        'X-Goog-Upload-Command': 'start',
+        'X-Goog-Upload-Header-Content-Length': String(blob.size),
+        'X-Goog-Upload-Header-Content-Type': a.mime,
+        'Content-Type': 'application/json',
+      },
+      body: meta,
       signal,
-    });
-  } else {
-    // The address wasn't readable from the page (a browser only sees response headers the
-    // server chooses to expose). Same upload as a single request instead.
+    }), cb, signal);
+    if (!start.ok) throw await failure(start, `Uploading "${a.name}"`);
+    return start.headers.get('x-goog-upload-url');
+  };
+
+  // Piece by piece. A failed piece is retried; before each retry the server is asked how
+  // much it actually has, because a piece can arrive even though its reply never did.
+  const inPieces = async (session: string): Promise<Response> => {
+    let offset = 0;
+    let fails = 0;
+    for (;;) {
+      const end = Math.min(offset + UPLOAD_CHUNK, blob.size);
+      const last = end === blob.size;
+      progress(offset);
+      try {
+        const r = await fetch(session, {
+          method: 'POST',
+          headers: { 'X-Goog-Upload-Offset': String(offset), 'X-Goog-Upload-Command': last ? 'upload, finalize' : 'upload' },
+          body: blob.slice(offset, end),
+          signal,
+        });
+        if (RETRY_STATUS.has(r.status)) throw new Retryable(`HTTP ${r.status}`);
+        if (!r.ok) {
+          // Usually "wrong offset": the piece before DID arrive, only its reply was lost
+          // (browsers quietly resend in that case, and the server rejects the duplicate).
+          // Ask where the server is and carry on from there; a real refusal has no answer
+          // to give and falls through.
+          const at = await whereIsIt(session);
+          if (at === null || at === offset || fails >= BACKOFF.length) throw await failure(r, `Uploading "${a.name}"`);
+          r.body?.cancel().catch(() => {});
+          fails++;
+          offset = at;
+          continue;
+        }
+        if (last) return r;
+        offset = end;
+        fails = 0;
+      } catch (e) {
+        if (!isRetryable(e) || fails >= BACKOFF.length) throw e;
+        cb.onStatus?.(`↻ Uploading ${a.name}: connection lost at ${Math.floor((offset / blob.size) * 100)}% — resuming in ${BACKOFF[fails]}s…`);
+        await sleep(BACKOFF[fails++], signal);
+        const at = await whereIsIt(session);
+        if (at !== null) offset = at;
+      }
+    }
+  };
+  // How many bytes the server holds for this upload; null when it won't (or can't) say.
+  const whereIsIt = async (session: string): Promise<number | null> => {
+    const q = await fetch(session, { method: 'POST', headers: { 'X-Goog-Upload-Command': 'query' }, signal }).catch((e) => { if (isAbort(e)) throw e; return null; });
+    q?.body?.cancel().catch(() => {});
+    if (q?.headers.get('x-goog-upload-status') === 'final') return null;   // finished, confirmation lost → caller starts over
+    const got = q?.headers.get('x-goog-upload-size-received');
+    return got != null && got !== '' && Number.isFinite(Number(got)) ? Math.min(Number(got), blob.size) : null;
+  };
+
+  const whole = (session: string) => sturdyFetch(`Uploading ${a.name}`, () => fetch(session, {
+    method: 'POST',
+    headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
+    body: blob,
+    signal,
+  }), cb, signal);
+
+  // The address wasn't readable from the page (a browser only sees response headers the
+  // server chooses to expose). Same upload as one self-contained request.
+  const multipart = () => {
     const boundary = `bubble${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
     const body = new Blob([
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${a.mime}\r\n\r\n`,
       blob,
       `\r\n--${boundary}--`,
     ]);
-    resp = await fetch(`${uploadUrl}?uploadType=multipart`, {
+    return sturdyFetch(`Uploading ${a.name}`, () => fetch(`${uploadUrl}?uploadType=multipart`, {
       method: 'POST',
       headers: { 'x-goog-api-key': key, 'X-Goog-Upload-Protocol': 'multipart', 'Content-Type': `multipart/related; boundary=${boundary}` },
       body,
       signal,
-    });
+    }), cb, signal);
+  };
+
+  progress(0);
+  let resp: Response;
+  let session = await openSession();
+  if (!session) {
+    resp = await multipart();
+  } else if (blob.size <= UPLOAD_CHUNK) {
+    resp = await whole(session);
+  } else {
+    try {
+      resp = await inPieces(session);
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      // Piecewise didn't work out (retries exhausted, or the server disliked it). One
+      // more go the plain way, from the top, before giving up on the file.
+      cb.onStatus?.(`↻ Uploading ${a.name}: starting over in one piece…`);
+      session = await openSession();
+      resp = session ? await whole(session) : await multipart();
+    }
   }
   if (!resp.ok) throw await failure(resp, `Uploading "${a.name}"`);
   const file = await waitUntilUsable(base, key, (await resp.json())?.file, a, cb, signal);
@@ -239,19 +346,15 @@ export async function streamGemini(
     const turns = await gatherTurns(messages);
     const outLimit = (await cachedGeminiModels(settings)).find(m => m.id === model)?.out;
 
-    // Get every recording where the service can read it, before the first request.
-    for (const turn of turns) {
-      for (const p of turn.parts) {
-        if (p.t !== 'media') continue;
-        if (viaOpenRouter) {
+    // OpenRouter carries recordings inside the request itself: check they can go.
+    if (viaOpenRouter) {
+      for (const turn of turns) {
+        for (const p of turn.parts) {
+          if (p.t !== 'media') continue;
           if (!p.blob) throw new Error(`"${p.a.name}" is no longer stored on this device — attach it again.`);
           if (p.blob.size > OPENROUTER_INLINE_MAX) {
             throw new Error(`"${p.a.name}" is ${mb(p.blob.size)}. OpenRouter has no file upload, so recordings over ${mb(OPENROUTER_INLINE_MAX)} need a Google API key (Settings → Gemini → Source: Google) — that route takes files up to 2 GB.`);
           }
-        } else if (!(p.a.fileUri && (p.a.fileExpires || 0) > Date.now() && p.a.fileKeyTag === keyTag(settings.gemini_api_key.trim()))) {
-          if (!p.blob) throw new Error(`"${p.a.name}" was uploaded with a different API key and is no longer stored on this device — attach it again.`);
-          if (p.blob.size > FILES_API_MAX) throw new Error(`"${p.a.name}" is ${mb(p.blob.size)}; Google accepts files up to 2 GB.`);
-          await uploadToGoogle(settings, p.a, p.blob, cb, signal);
         }
       }
     }
@@ -314,16 +417,47 @@ export async function streamGemini(
       };
     }
 
+    // Upload the recordings a request refers to; `force` = even ones believed uploaded.
+    const ensureUploads = async (force: boolean) => {
+      for (const turn of turns) {
+        for (const p of turn.parts) {
+          if (p.t !== 'media' || viaOpenRouter) continue;
+          const ok = p.a.fileUri && (p.a.fileExpires || 0) > Date.now() && p.a.fileKeyTag === keyTag(settings.gemini_api_key.trim());
+          if (ok && !(force && p.blob)) continue;
+          if (!p.blob) throw new Error(`"${p.a.name}" was uploaded with a different API key and is no longer stored on this device — attach it again.`);
+          if (p.blob.size > FILES_API_MAX) throw new Error(`"${p.a.name}" is ${mb(p.blob.size)}; Google accepts files up to 2 GB.`);
+          await uploadToGoogle(settings, p.a, p.blob, cb, signal);
+        }
+      }
+    };
+    await ensureUploads(false);
+
+    let drops = 0;          // connection losses in a row, mid-reply
+    let reuploaded = false;
     for (let round = 1; ; round++) {
-      // From the second round on: the reply so far goes back as the model's own turn,
-      // followed by the instruction to carry straight on.
-      const extra: Turn[] = round === 1 ? [] : [
+      // Whenever there is text already — cut off at the limit, or the connection died
+      // mid-reply — it goes back as the model's own turn, followed by the instruction to
+      // carry straight on. Nothing already written is ever asked for twice.
+      const resuming = allText.length > 0;
+      const extra: Turn[] = !resuming ? [] : [
         { role: 'model', parts: [{ t: 'text', text: allText }] },
         { role: 'user', parts: [{ t: 'text', text: CONTINUE_PROMPT }] },
       ];
-      cb.onStatus?.(round === 1 ? '' : `✦ Hit the output limit — continuing (part ${round})…`);
-      const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(makeBody(extra)), signal });
-      if (!resp.ok) throw await failure(resp, round === 1 ? 'The request' : `Part ${round} of the reply`);
+      const payload = JSON.stringify(makeBody(extra));
+      const resp = await sturdyFetch(round === 1 ? 'Sending' : 'Continuing', () => fetch(url, { method: 'POST', headers, body: payload, signal }), cb, signal);
+      if (!resp.ok) {
+        const err = await failure(resp, round === 1 ? 'The request' : `Part ${round} of the reply`);
+        // Google no longer has the upload (expired early, deleted, other project): send
+        // the recording again, once, rather than fail a chat that still has the file.
+        if (!viaOpenRouter && !reuploaded && [400, 403, 404].includes(resp.status) && /file|permission/i.test(err.message)
+            && turns.some(t => t.parts.some(p => p.t === 'media' && p.blob))) {
+          reuploaded = true;
+          await ensureUploads(true);
+          round--;
+          continue;
+        }
+        throw err;
+      }
       const reader = resp.body?.getReader();
       if (!reader) throw new Error('No response body for streaming');
 
@@ -331,7 +465,7 @@ export async function streamGemini(
       // first stretch back until there is enough to compare against the end of the text
       // so far, and drop the overlap, so the seam doesn't show.
       let held = '';
-      let holding = round > 1;
+      let holding = resuming;
       const release = () => {
         if (!holding) return;
         holding = false;
@@ -344,12 +478,22 @@ export async function streamGemini(
         held = '';
         if (out) { allText += out; cb.onText(out); }
       };
+      let looping = false;
+      let sinceCheck = 0;
       const emit = (text: string) => {
         if (!text) return;
         cb.onStatus?.('');
         if (holding) { held += text; if (held.length >= 400) release(); return; }
         allText += text;
         cb.onText(text);
+        // Long transcripts have a known failure: the model gets stuck writing the same
+        // line over and over until the limit — and auto-continue would then pay for 40
+        // rounds of it. Same passage ≥ 12 times back to back at the end = stuck.
+        sinceCheck += text.length;
+        if (sinceCheck > 1500) {
+          sinceCheck = 0;
+          looping = /([\s\S]{12,300}?)\1{11,}$/.test(allText.slice(-4000));
+        }
       };
       const think = (text: string) => { if (text) { allThinking += text; cb.onThinking?.(text); } };
 
@@ -357,49 +501,79 @@ export async function streamGemini(
       let blocked = '';
       let produced = 0;
       let streamError: Error | null = null;
+      let dropped = false;
       const decoder = new TextDecoder();
       let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === '[DONE]') continue;
-          let evt: any;
-          try { evt = JSON.parse(data); } catch { continue; }
-          if (evt?.error) {
-            streamError = new Error(`The reply was cut off by a server error: ${evt.error.message || evt.error.status || evt.error.code || 'unknown error'}`);
-            continue;
-          }
-          // Google
-          if (evt?.promptFeedback?.blockReason) blocked = evt.promptFeedback.blockReason;
-          const cand = evt?.candidates?.[0];
-          if (cand) {
-            for (const p of cand.content?.parts || []) {
-              if (typeof p?.text !== 'string') continue;
-              if (p.thought) think(p.text);
-              else { produced += p.text.length; emit(p.text); }
+      try {
+        while (!looping) {
+          // A stream can also just go silent without closing. Long audio takes a while
+          // before the first word, so the patience here is generous.
+          let idle: ReturnType<typeof setTimeout> | undefined;
+          const chunk = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) => { idle = setTimeout(() => reject(new Retryable('no data for 5 minutes')), 5 * 60 * 1000); }),
+          ]).finally(() => clearTimeout(idle));
+          const { done, value } = chunk;
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const raw of lines) {
+            const line = raw.trim();
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (!data || data === '[DONE]') continue;
+            let evt: any;
+            try { evt = JSON.parse(data); } catch { continue; }
+            if (evt?.error) {
+              const code = Number(evt.error.code);
+              const msg = `The reply was cut off by a server error: ${evt.error.message || evt.error.status || evt.error.code || 'unknown error'}`;
+              streamError = RETRY_STATUS.has(code) || /UNAVAILABLE|overloaded|INTERNAL|DEADLINE/i.test(`${evt.error.status} ${evt.error.message}`) ? new Retryable(msg) : new Error(msg);
+              continue;
             }
-            if (cand.finishReason) finish = cand.finishReason;
+            // Google
+            if (evt?.promptFeedback?.blockReason) blocked = evt.promptFeedback.blockReason;
+            const cand = evt?.candidates?.[0];
+            if (cand) {
+              for (const p of cand.content?.parts || []) {
+                if (typeof p?.text !== 'string') continue;
+                if (p.thought) think(p.text);
+                else { produced += p.text.length; emit(p.text); }
+              }
+              if (cand.finishReason) finish = cand.finishReason;
+            }
+            // OpenRouter
+            const choice = evt?.choices?.[0];
+            if (choice) {
+              const d = choice.delta || {};
+              if (typeof d.content === 'string') { produced += d.content.length; emit(d.content); }
+              if (typeof d.reasoning === 'string') think(d.reasoning);
+              if (choice.finish_reason) finish = choice.native_finish_reason === 'MAX_TOKENS' ? 'MAX_TOKENS' : choice.finish_reason;
+            }
           }
-          // OpenRouter
-          const choice = evt?.choices?.[0];
-          if (choice) {
-            const d = choice.delta || {};
-            if (typeof d.content === 'string') { produced += d.content.length; emit(d.content); }
-            if (typeof d.reasoning === 'string') think(d.reasoning);
-            if (choice.finish_reason) finish = choice.native_finish_reason === 'MAX_TOKENS' ? 'MAX_TOKENS' : choice.finish_reason;
-          }
+          if (streamError) throw streamError;
         }
-        if (streamError) throw streamError;
+        // Closed without ever saying why it ended = the connection went, not the model.
+        if (!looping && !finish && !blocked) throw new Retryable('the stream ended early');
+      } catch (e) {
+        reader.cancel().catch(() => {});
+        if (!isRetryable(e)) { release(); throw e; }
+        dropped = true;
       }
+      if (looping) reader.cancel().catch(() => {});
       release();
 
+      if (looping) { stop = { reason: 'loop' }; break; }
+      if (dropped) {
+        // Pick up from the last character received. Progress resets the count, so a
+        // flaky line can interrupt a long transcript many times without ending it.
+        if (produced) drops = 0;
+        if (drops >= BACKOFF.length || round >= MAX_ROUNDS) throw new Error(`The connection kept dropping${allText ? ' — the text so far is kept. Send "continue" to carry on from here' : ''}.`);
+        cb.onStatus?.(`↻ Connection lost${allText ? ' mid-reply — resuming where it stopped' : ''} in ${BACKOFF[drops]}s…`);
+        await sleep(BACKOFF[drops++], signal);
+        continue;
+      }
+      drops = 0;
       const cutOff = finish === 'MAX_TOKENS' || finish === 'length';
       if (blocked || BLOCK_REASONS.test(finish)) {
         stop = { reason: 'refusal', category: blocked || finish };
@@ -409,16 +583,21 @@ export async function streamGemini(
       // Cut off without writing anything (the whole allowance went on thinking, say):
       // asking again would loop without progress.
       if (!produced || round >= MAX_ROUNDS) { stop = { reason: 'length' }; break; }
+      cb.onStatus?.(`✦ Hit the output limit — continuing (part ${round + 1})…`);
     }
 
     cb.onStatus?.('');
     cb.onDone({ text: allText, thinking: allThinking || undefined, stop });
   } catch (e) {
     cb.onStatus?.('');
-    if ((e as Error).name === 'AbortError') {
+    if (isAbort(e)) {
       cb.onDone({ text: allText, thinking: allThinking || undefined });
       return;
     }
-    cb.onError(e as Error);
+    // A network failure that outlasted every retry reaches here as the browser's bare
+    // "Failed to fetch". Say what actually happened and what to do.
+    cb.onError(e instanceof TypeError
+      ? new Error(`Couldn't reach ${viaOpenRouter ? 'OpenRouter' : 'Google'} after several tries — check the connection.${allText ? ' The text so far is kept; send "continue" to carry on from here.' : ' Nothing was lost: regenerate when you are back online (an uploaded recording is not sent again).'}`)
+      : e as Error);
   }
 }

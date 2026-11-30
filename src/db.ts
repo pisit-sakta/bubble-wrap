@@ -59,12 +59,25 @@ export async function deleteConversation(id: string): Promise<void> {
   await db.delete('conversations', id);
 }
 
-export async function putBlob(id: string, blob: Blob): Promise<void> {
-  const db = await getDb();
-  await db.put('blobs', blob, id);
+// The picked file is also held here for as long as the app stays open. A phone can refuse
+// to store a 600 MB recording (storage quota) — that must not stop it being sent now.
+const liveBlobs = new Map<string, Blob>();
+
+// → false when the device would not store it: usable this session, gone after a restart.
+export async function putBlob(id: string, blob: Blob): Promise<boolean> {
+  liveBlobs.set(id, blob);
+  try {
+    const db = await getDb();
+    await db.put('blobs', blob, id);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function getBlob(id: string): Promise<Blob | undefined> {
+  const live = liveBlobs.get(id);
+  if (live) return live;
   const db = await getDb();
   return db.get('blobs', id);
 }
