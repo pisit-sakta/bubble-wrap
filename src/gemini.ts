@@ -35,6 +35,10 @@ const FILES_API_MAX = 2 * 1024 * 1024 * 1024;
 // OpenRouter has no upload API: the recording rides inside the JSON request as base64,
 // which a phone has to build in memory. Past this it is the wrong tool for the job.
 const OPENROUTER_INLINE_MAX = 40 * 1024 * 1024;
+// What transcription aims a part at on that route. OpenRouter publishes no figure for
+// audio in a chat request; 25 MB is the one that recurs in its audio documentation, and a
+// request is a third bigger than the audio in it (base64). 18 MB of audio stays under.
+export const INLINE_PART_BYTES = 18 * 1024 * 1024;
 const INLINE_IMAGE_BUDGET = 14 * 1024 * 1024; // Google caps a request body at 20 MB
 
 const trimUrl = (u: string) => (u || '').trim().replace(/\/+$/, '');
@@ -47,8 +51,37 @@ export function geminiReady(s: Settings): boolean {
     : !!(s.gemini_url && s.gemini_api_key);
 }
 export function activeGeminiModel(s: Settings): string {
-  return s.gemini_source === 'openrouter' ? s.openrouter_model : s.gemini_model;
+  // ":batch" is OpenRouter's half-price queue — same model, answer within a day. A live
+  // request needs the ordinary one.
+  return (s.gemini_source === 'openrouter' ? s.openrouter_model : s.gemini_model).replace(/:batch$/, '');
 }
+
+// More than this route can carry in one request. Transcription answers it by cutting
+// the part in two; anywhere else it is reported as it is.
+export class TooLarge extends Error {}
+
+export interface GeminiOptions {
+  // 'max' = the most reasoning the model offers; 'high' = one notch under that.
+  thinking?: 'max' | 'high';
+}
+
+// ── Thinking effort ──
+// "Maximum" is spelled differently on every model: Gemini 4 Neon and Hydrogen call it
+// xhigh, Carbon and Argon stop at high, the 2.5 line takes a token budget instead, and
+// some take nothing at all. A table of that would be stale by the next release. So: ask
+// for the most, and each time the API refuses the setting, step down one. A refusal
+// comes straight back and costs nothing, and what a model accepted is remembered for
+// the rest of the session.
+const GOOGLE_RUNGS: { tier: number; set: Record<string, unknown> | null }[] = [
+  { tier: 3, set: { thinkingLevel: 'xhigh' } }, { tier: 3, set: { thinkingLevel: 'XHIGH' } },
+  { tier: 2, set: { thinkingLevel: 'high' } }, { tier: 2, set: { thinkingLevel: 'HIGH' } },
+  { tier: 1, set: { thinkingBudget: 32768 } }, { tier: 1, set: { thinkingBudget: 24576 } }, { tier: 1, set: { thinkingBudget: -1 } },
+  { tier: 0, set: null },
+];
+const OPENROUTER_RUNGS: typeof GOOGLE_RUNGS = [
+  { tier: 3, set: { effort: 'xhigh' } }, { tier: 2, set: { effort: 'high' } }, { tier: 0, set: null },
+];
+const acceptedRung = new Map<string, number>();
 
 // Errors worth trying again: the connection dropped, or the service said "busy".
 class Retryable extends Error {}
@@ -124,7 +157,7 @@ export async function fetchGeminiModels(s: Settings): Promise<GeminiModel[]> {
     if (!resp.ok) throw await failure(resp, 'Loading the model list');
     const json: any = await resp.json();
     models = (json?.data || [])
-      .filter((m: any) => typeof m?.id === 'string' && m.id.startsWith('google/gemini'))
+      .filter((m: any) => typeof m?.id === 'string' && m.id.startsWith('google/gemini') && !/:batch$/.test(m.id))
       .map((m: any) => ({ id: m.id, out: m.top_provider?.max_completion_tokens || undefined }));
   } else {
     const resp = await fetch(`${trimUrl(s.gemini_url)}/models?pageSize=1000`, { headers: { 'x-goog-api-key': s.gemini_api_key.trim() } });
@@ -367,9 +400,18 @@ export async function streamGemini(
   systemPrompt: string,
   cb: GeminiCallbacks,
   signal?: AbortSignal,
+  opts: GeminiOptions = {},
 ): Promise<void> {
   const viaOpenRouter = settings.gemini_source === 'openrouter';
   const model = activeGeminiModel(settings);
+  const rungs = viaOpenRouter ? OPENROUTER_RUNGS : GOOGLE_RUNGS;
+  const ceiling = opts.thinking === 'max' ? 3 : opts.thinking === 'high' ? 2 : -1;   // -1: leave thinking to the model
+  const rungKey = `${viaOpenRouter ? 'or' : 'g'}:${model}:${ceiling}`;
+  let rung = ceiling < 0 ? -1 : acceptedRung.get(rungKey) ?? rungs.findIndex(r => r.tier <= ceiling);
+  let steppedDown = false;
+  const thinking = () => (rung >= 0 ? rungs[rung].set : null);
+  // Deep thinking can mean minutes before the first word. Don't mistake it for a dead line.
+  const idleMinutes = ceiling >= 0 ? 12 : 5;
   let allText = '';
   let allThinking = '';
   let stop: StopInfo | undefined;
@@ -385,7 +427,7 @@ export async function streamGemini(
           if (p.t !== 'media') continue;
           if (!p.blob) throw new Error(`"${p.a.name}" is no longer stored on this device — attach it again.`);
           if (p.blob.size > OPENROUTER_INLINE_MAX) {
-            throw new Error(`"${p.a.name}" is ${mb(p.blob.size)}. OpenRouter has no file upload, so recordings over ${mb(OPENROUTER_INLINE_MAX)} need a Google API key (Settings → Gemini → Source: Google) — that route takes files up to 2 GB.`);
+            throw new TooLarge(`"${p.a.name}" is ${mb(p.blob.size)}. OpenRouter has no file upload, so recordings over ${mb(OPENROUTER_INLINE_MAX)} need a Google API key (Settings → Gemini → Source: Google) — that route takes files up to 2 GB.`);
           }
         }
       }
@@ -424,6 +466,7 @@ export async function streamGemini(
         // Ask for the model's whole allowance; unknown model → leave it to the provider's default.
         const body: any = { model, messages: msgs, stream: true };
         if (outLimit) body.max_tokens = outLimit;
+        if (thinking()) body.reasoning = thinking();
         return body;
       };
     } else {
@@ -444,7 +487,12 @@ export async function streamGemini(
             .map(c => ({ category: `HARM_CATEGORY_${c}`, threshold: 'BLOCK_NONE' })),
         };
         if (systemPrompt.trim()) body.systemInstruction = { parts: [{ text: systemPrompt }] };
-        if (outLimit) body.generationConfig = { maxOutputTokens: outLimit };
+        const config: any = {};
+        if (outLimit) config.maxOutputTokens = outLimit;
+        // Thought summaries are asked for too: they keep the stream visibly alive
+        // through a long think, and show what it is doing.
+        if (thinking()) config.thinkingConfig = { ...thinking(), includeThoughts: true };
+        if (Object.keys(config).length) body.generationConfig = config;
         return body;
       };
     }
@@ -489,8 +537,16 @@ export async function streamGemini(
           round--;
           continue;
         }
+        // The thinking setting isn't one this model takes: next one down.
+        if (rung >= 0 && rung < rungs.length - 1 && resp.status === 400 && /think|reasoning|effort/i.test(err.message)) {
+          rung++;
+          round--;
+          continue;
+        }
+        if (resp.status === 413 || /too large|payload size|request size|exceeds the (maximum|limit)|maximum allowed size/i.test(err.message)) throw new TooLarge(err.message);
         throw err;
       }
+      if (rung >= 0) acceptedRung.set(rungKey, rung);
       const reader = resp.body?.getReader();
       if (!reader) throw new Error('No response body for streaming');
 
@@ -544,7 +600,7 @@ export async function streamGemini(
           let idle: ReturnType<typeof setTimeout> | undefined;
           const chunk = await Promise.race([
             reader.read(),
-            new Promise<never>((_, reject) => { idle = setTimeout(() => reject(new Retryable('no data for 5 minutes')), 5 * 60 * 1000); }),
+            new Promise<never>((_, reject) => { idle = setTimeout(() => reject(new Retryable(`no data for ${idleMinutes} minutes`)), idleMinutes * 60 * 1000); }),
           ]).finally(() => clearTimeout(idle));
           const { done, value } = chunk;
           if (done) break;
@@ -613,8 +669,19 @@ export async function streamGemini(
         break;
       }
       if (!cutOff) break;
-      // Cut off without writing anything (the whole allowance went on thinking, say):
-      // asking again would loop without progress.
+      // Cut off without writing a word: the whole allowance went on thinking. Thinking as
+      // hard as possible is no use if it leaves no room for the answer, so drop one level
+      // and ask once more.
+      if (!produced && rung >= 0 && !steppedDown) {
+        const lower = rungs.findIndex((r, i) => i > rung && r.tier < rungs[rung].tier);
+        if (lower > 0) {
+          rung = lower;
+          steppedDown = true;
+          cb.onStatus?.('↻ All of the output allowance went on thinking — asking again with a little less…');
+          continue;
+        }
+      }
+      // Still nothing (or no end in sight): asking again would loop without progress.
       if (!produced || round >= MAX_ROUNDS) { stop = { reason: 'length' }; break; }
       cb.onStatus?.(`✦ Hit the output limit — continuing (part ${round + 1})…`);
     }

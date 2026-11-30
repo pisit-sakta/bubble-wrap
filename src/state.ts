@@ -1,4 +1,4 @@
-import type { Settings, Conversation, Message } from './types';
+import type { Settings, Conversation, Message, MessageVariant } from './types';
 import { DEFAULT_SETTINGS, RETIRED_GEMINI } from './defaults';
 import {
   loadSettings, saveSettings,
@@ -31,6 +31,7 @@ class Store {
     if (saved) this.settings = { ...DEFAULT_SETTINGS, ...saved };
     // A stored choice of a since-retired model would be silently rerouted by Google to a
     // different one; move it to the current default instead.
+    this.settings.openrouter_model = (this.settings.openrouter_model || '').replace(/:batch$/, '') || DEFAULT_SETTINGS.openrouter_model;
     if (RETIRED_GEMINI.test(this.settings.gemini_model)) this.settings.gemini_model = DEFAULT_SETTINGS.gemini_model;
     if (RETIRED_GEMINI.test(this.settings.openrouter_model)) this.settings.openrouter_model = DEFAULT_SETTINGS.openrouter_model;
     this.conversations = await listConversations();
@@ -159,7 +160,7 @@ class Store {
 
     if (!m.variants) m.variants = [];
     // Capture current state as a variant (the "old" version).
-    m.variants.push({
+    fileCurrent(m, {
       content: m.content,
       thinking: m.thinking,
       attachments: m.attachments,
@@ -244,7 +245,7 @@ class Store {
     const m = this.current.messages[i];
     const downstream = this.current.messages.slice(i + 1).map(snapshotMessage);
     if (!m.variants) m.variants = [];
-    m.variants.push({
+    fileCurrent(m, {
       content: m.content,
       thinking: m.thinking,
       attachments: m.attachments,
@@ -344,6 +345,17 @@ class Store {
     this.emit();
     return true;
   }
+}
+
+// File a message's current state among its variants before it is replaced. The version on
+// show usually has a slot already (it was filed when it was made): refresh that slot. Only
+// a version that was never filed gets a new one. Pushing every time — as this used to —
+// left a duplicate behind on each Regenerate or Edit after the first, so three attempts
+// read "4 / 4".
+function fileCurrent(m: Message, state: MessageVariant) {
+  const at = m.activeVariant;
+  if (at !== undefined && at >= 0 && at < m.variants!.length) m.variants![at] = state;
+  else m.variants!.push(state);
 }
 
 function snapshotMessage(m: Message): Message {

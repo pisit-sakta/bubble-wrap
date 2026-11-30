@@ -8,7 +8,7 @@
 // the part it was on instead of starting the recording over.
 import type { Settings, Message, Attachment, TranscriptJob, TranscriptPart } from './types';
 import type { StopInfo } from './api';
-import { streamGemini, activeGeminiModel, type GeminiCallbacks } from './gemini';
+import { streamGemini, activeGeminiModel, TooLarge, INLINE_PART_BYTES, type GeminiCallbacks, type GeminiOptions } from './gemini';
 import { analyzeAudio, quietMoment } from './audiosplit';
 import { getBlob, holdBlob, releaseBlob } from './db';
 
@@ -25,12 +25,40 @@ export function clock(seconds: number): string {
 }
 
 // Where a recording of this length is cut: [0, …, duration]. 68 min → 0, 30, 60, 68.
-export function partBounds(duration: number): number[] {
-  if (!(duration > SPLIT_OVER)) return [0, Math.max(0, duration || 0)];
+// `part` is the length of a part. `always` cuts a recording even if it runs under an
+// hour, and `even` makes the parts equal instead of "full parts, then the remainder" —
+// both for routes where a part has a size ceiling (see sizing() below).
+export function partBounds(duration: number, part = PART_SECONDS, always = false, even = false): number[] {
+  if (!(duration > SPLIT_OVER) && !(always && duration > part)) return [0, Math.max(0, duration || 0)];
+  if (even) {
+    // A remainder may not be folded into its neighbour here: that would push the
+    // neighbour over the ceiling the part length was chosen to stay under.
+    const n = Math.ceil(duration / part);
+    return Array.from({ length: n + 1 }, (_, i) => (i === n ? duration : (i * duration) / n));
+  }
   const marks = [0];
-  while (duration - marks[marks.length - 1] > PART_SECONDS + MIN_LAST_PART) marks.push(marks[marks.length - 1] + PART_SECONDS);
+  while (duration - marks[marks.length - 1] > part + MIN_LAST_PART) marks.push(marks[marks.length - 1] + part);
   marks.push(duration);
   return marks;
+}
+
+// How long a part may be. Through Google's own API a part is uploaded as a file and
+// size is no object: 30 minutes. Through OpenRouter it travels inside the request, which
+// has a ceiling — so there a part is as long as fits, and a recording under an hour is
+// cut too if it would not fit whole. A 64 kbps MP3 still gets its 30 minutes; a 192 kbps
+// one gets about 12, and a WAV (115 MB an hour even after shrinking) gets 9.
+export function sizing(audio: { duration: number; bytesPerSecond?: number }, inline: boolean): { part: number; always: boolean; even: boolean } {
+  if (!inline || !audio.bytesPerSecond) return { part: PART_SECONDS, always: false, even: false };
+  const fits = Math.floor(INLINE_PART_BYTES / audio.bytesPerSecond / 60) * 60;
+  const part = Math.max(180, Math.min(PART_SECONDS, fits));
+  return { part, always: audio.duration * audio.bytesPerSecond > INLINE_PART_BYTES, even: part < PART_SECONDS };
+}
+
+// How many parts a recording will go in — for saying so before it starts.
+export function plannedParts(audio: { duration?: number; bytesPerSecond?: number }, inline: boolean): number {
+  if (!audio.duration) return 1;
+  const size = sizing({ duration: audio.duration, bytesPerSecond: audio.bytesPerSecond }, inline);
+  return partBounds(audio.duration, size.part, size.always, size.even).length - 1;
 }
 
 // ── Timestamps ──
@@ -125,7 +153,7 @@ function partPrompt(o: { name: string; index: number; count: number; earlier: st
       if (tail) out.push(`- For continuity, part ${k - 1} ended like this (timestamps removed):`, '"""', tail, '"""');
     }
   }
-  if (o.extra.trim()) out.push('', `Extra instructions from the user: ${o.extra.trim()}`);
+  if (o.extra.trim()) out.push('', `Notes from the user (names, terms, anything to get right): ${o.extra.trim()}`);
   return out.join('\n');
 }
 
@@ -182,15 +210,16 @@ function compose(jobs: TranscriptJob[], live: Live): string {
 
 // One request for one part, as a promise. Resolves with whatever text there is when the
 // request ends — including when the user stops it; the caller checks the signal.
-function runPart(settings: Settings, ask: Message, system: string, onLive: (text: string) => void, onStatus: (s: string) => void, signal?: AbortSignal): Promise<{ text: string; stop?: StopInfo }> {
+function runPart(settings: Settings, ask: Message, system: string, onLive: (text: string) => void, onStatus: (s: string) => void, signal: AbortSignal | undefined, opts: GeminiOptions): Promise<{ text: string; stop?: StopInfo }> {
   return new Promise((resolve, reject) => {
     let text = '';
     streamGemini(settings, [ask], system, {
       onText: (d) => { text += d; onLive(text); },
+      onThinking: () => { if (!text) onStatus('thinking…'); },
       onStatus,
       onDone: (full) => resolve({ text: full.text, stop: full.stop }),
       onError: reject,
-    }, signal).catch(reject);
+    }, signal, opts).catch(reject);
   });
 }
 
@@ -203,10 +232,12 @@ export async function streamTranscription(
   cb: GeminiCallbacks,
   signal?: AbortSignal,
   resume?: TranscriptJob[],
+  opts: GeminiOptions = {},
 ): Promise<void> {
   const turn = messages[messages.length - 1];
   const recordings = (turn?.attachments || []).filter(a => a.kind === 'media');
   const context = (turn?.attachments || []).filter(a => a.kind !== 'media');   // an agenda, a list of names: goes with every part
+  const inline = settings.gemini_source === 'openrouter';
   const jobs: TranscriptJob[] = recordings.map(a => {
     const old = resume?.find(j => j.attachmentId === a.id);
     return old ? { ...old, parts: old.parts.map(p => ({ ...p })) } : { attachmentId: a.id, name: a.name, duration: a.duration || 0, parts: [] };
@@ -226,30 +257,37 @@ export async function streamTranscription(
       where = `“${a.name}”`;
 
       const blob = await getBlob(a.id).catch(() => undefined);
-      if (!blob) throw new Error(`“${a.name}” is no longer stored on this device, so it can't be transcribed from here. Attach it again in a new message.`);
+      if (!blob) throw new Error(`“${a.name}” is no longer stored on this device, so it can't be transcribed from here. Choose it again on the Transcribe page.`);
       cb.onStatus?.(`🎙 ${tag}Reading the recording…`);
       const plan = await analyzeAudio(blob);
       if (plan) job.duration = plan.duration;
       job.model = activeGeminiModel(settings);
 
+      // A cut, moved to the nearest pause.
+      const pause = async (t: number) => {
+        cb.onStatus?.(`🎙 ${tag}Finding a pause near ${clock(t)} to cut at…`);
+        const at = await quietMoment(plan!, t);
+        checkStop();
+        return at;
+      };
+      // Planned but not started (it failed on its first part, say): plan again, in case
+      // what stopped it was the plan — parts too big for the route it is going by.
+      if (!job.parts.some(p => p.done)) job.parts = [];
       if (!job.parts.length) {
-        const marks = plan ? partBounds(plan.duration) : [0, job.duration];
-        for (let i = 1; i < marks.length - 1; i++) {
-          cb.onStatus?.(`🎙 ${tag}Finding a pause near ${clock(marks[i])} to cut at…`);
-          marks[i] = await quietMoment(plan!, marks[i]);
-          checkStop();
-        }
+        const size = plan ? sizing(plan, inline) : { part: PART_SECONDS, always: false, even: false };
+        const marks = plan ? partBounds(plan.duration, size.part, size.always, size.even) : [0, job.duration];
+        for (let i = 1; i < marks.length - 1; i++) marks[i] = await pause(marks[i]);
         job.parts = marks.slice(1).map((end, i) => ({ start: marks[i], end }));
         // Too long to want in one piece, but no way to cut it here: say so afterwards.
         job.whole = !plan && job.duration > SPLIT_OVER;
       }
       publish(true);
 
-      const n = job.parts.length;
-      for (let pi = 0; pi < n; pi++) {
+      for (let pi = 0; pi < job.parts.length; pi++) {
         const part = job.parts[pi];
         if (!todo(part)) continue;
         checkStop();
+        const n = job.parts.length;
         const label = n > 1 ? `Part ${pi + 1} of ${n} (${clock(part.start)}–${clock(part.end)})` : `Transcribing ${a.name}${job.duration ? ` (${clock(job.duration)})` : ''}`;
         where = n > 1 ? `part ${pi + 1} of ${n}` : `“${a.name}”`;
         let trying = '';
@@ -273,14 +311,14 @@ export async function streamTranscription(
           const ask: Message = {
             id: `transcribe-${held || a.id}`, role: 'user', createdAt: Date.now(),
             attachments: [...context, audio],
-            content: partPrompt({ name: a.name, index: pi, count: n, earlier: job.parts.slice(0, pi).map(p => p.text || '').join('\n\n'), extra: turn.content || '' }),
+            content: partPrompt({ name: a.name, index: pi, count: n, earlier: job.parts.slice(0, pi).map(p => p.text || '').join('\n\n'), extra: turn.transcribe?.notes || '' }),
           };
           const onClock = (t: string) => (n > 1 ? shiftTimestamps(t, part.start) : t);
           // Redoing a flagged part: what is there already stays unless the new try beats it.
           let best: Attempt | null = part.done ? { text: part.text || '', flaw: part.flaw, minor: part.minor, reach: Math.max(0, stamps(part.text || '').last - part.start) } : null;
           for (let attempt = 1; attempt <= 2; attempt++) {
             live = { job: ji, part: pi, text: '' };
-            const r = await runPart(settings, ask, systemPrompt, (t) => { live!.text = onClock(t); cb.onReplace?.(compose(jobs, live)); }, status, signal);
+            const r = await runPart(settings, ask, systemPrompt, (t) => { live!.text = onClock(t); cb.onReplace?.(compose(jobs, live)); }, status, signal, opts);
             live.text = onClock(r.text);
             checkStop();
             const got = judge(live.text, r.stop, part);
@@ -294,6 +332,20 @@ export async function streamTranscription(
           if (!part.flaw) { delete part.flaw; delete part.minor; }
           live = null;
           publish(true);
+        } catch (e) {
+          // Too big for one request on this route. Halve this part and every part still
+          // to come, and carry on from the first half; nothing already done is touched.
+          if (!(e instanceof TooLarge) || !plan || part.end - part.start < 240) throw e;
+          live = null;
+          const halved: TranscriptPart[] = [];
+          for (const [i, p] of job.parts.entries()) {
+            if (i < pi || p.done || p.end - p.start < 240) { halved.push(p); continue; }
+            const mid = await pause((p.start + p.end) / 2);
+            halved.push({ start: p.start, end: mid }, { start: mid, end: p.end });
+          }
+          job.parts = halved;
+          publish(true);
+          pi--;   // the same position again: it now holds the first half
         } finally {
           if (held) releaseBlob(held);
         }
@@ -327,6 +379,20 @@ export async function streamTranscription(
   }
 }
 
+// What the second request is told: the write-up, made from the whole transcript at once.
+export const WRITEUP_SYSTEM = [
+  'The conversation holds the transcript of a recording, followed by a request for a document based on it: minutes, a summary, a translation, or whatever the request describes. The request may speak of "the audio" or "the recording"; the transcript is that recording.',
+  'Write exactly the document asked for, in the language and with the heading, structure and level of detail the request specifies. Where it does not specify, be complete rather than brief: cover every topic, decision, figure, date and action item, with who said or owns what.',
+  'Use only what the transcript contains. Keep names, numbers and terms as they appear there. Where the transcript is marked incomplete or is unclear, say so at that point instead of guessing.',
+  'Give the whole document, however long, and nothing else: no preamble, no remarks about the transcript, no closing note.',
+].join('\n');
+
+// A recording's name as the start of a file name. Letters of any alphabet stay; only
+// what file systems refuse goes.
+export function safeStem(name: string): string {
+  return stem(name).replace(/[\/\\:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'recording';
+}
+
 // ── The document ──
 export function transcriptFile(m: Message): { name: string; text: string } {
   const jobs = m.transcripts || [];
@@ -338,7 +404,6 @@ export function transcriptFile(m: Message): { name: string; text: string } {
     jobs[0]?.model || '',
     new Date(m.createdAt).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }),
   ].filter(Boolean).join(' · ');
-  // Keep letters of any alphabet in the file name; drop only what file systems refuse.
-  const safe = title.replace(/[\/\\:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'recording';
+  const safe = jobs.length === 1 ? safeStem(jobs[0].name) : safeStem(title);
   return { name: `${safe} transcript.md`, text: `# ${title}\n\n*${facts}*\n\n---\n\n${(m.content || '').trim()}\n` };
 }

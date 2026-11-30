@@ -66,6 +66,12 @@ const liveBlobs = new Map<string, Blob>();
 // A part cut from a recording: wanted for one upload, never worth writing to disk.
 export function holdBlob(id: string, blob: Blob): void { liveBlobs.set(id, blob); }
 export function releaseBlob(id: string): void { liveBlobs.delete(id); }
+// A recording that was picked and then taken off again before anything was sent.
+export async function dropBlob(id: string): Promise<void> {
+  liveBlobs.delete(id);
+  const db = await getDb();
+  await db.delete('blobs', id);
+}
 
 // → false when the device would not store it: usable this session, gone after a restart.
 export async function putBlob(id: string, blob: Blob): Promise<boolean> {

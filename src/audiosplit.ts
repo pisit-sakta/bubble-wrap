@@ -26,6 +26,7 @@ export interface Piece {
 export interface AudioPlan {
   kind: 'wav' | 'mp3' | 'aac' | 'mp4';
   duration: number;   // seconds
+  bytesPerSecond: number;   // size of the parts this plan produces, for routes with a size ceiling
   cut(start: number, end: number, onProgress?: (fraction: number) => void): Promise<Piece>;
 }
 
@@ -97,6 +98,7 @@ async function planWav(file: Blob): Promise<AudioPlan | null> {
     return {
       kind: 'wav',
       duration: blocks * perBlock,
+      bytesPerSecond: blockAlign / perBlock,
       async cut(start, end) {
         const a = at(start), b = at(end);
         return { blob: new Blob([wavHeader(fmt!, (b - a) * blockAlign), file.slice(dataAt + a * blockAlign, dataAt + b * blockAlign)], { type: 'audio/wav' }), mime: 'audio/wav', ext: 'wav', start: a * perBlock, end: b * perBlock };
@@ -112,6 +114,7 @@ async function planWav(file: Blob): Promise<AudioPlan | null> {
   return {
     kind: 'wav',
     duration: frames / rate,
+    bytesPerSecond: convert ? outRate * 2 : rate * blockAlign,
     async cut(start, end, onProgress) {
       const a = at(start), b = at(end);
       const span = { start: a / rate, end: b / rate, mime: 'audio/wav', ext: 'wav' };
@@ -344,6 +347,7 @@ async function planFrames(file: Blob): Promise<AudioPlan | null> {
   return {
     kind: mp3 ? 'mp3' : 'aac',
     duration: count * perFrame,
+    bytesPerSecond: (end - offsets[0]) / (count * perFrame),
     async cut(start, end_) {
       const a = at(start), b = at(end_);
       return { blob: file.slice(offsets[a], b >= count ? end : offsets[b], mime), mime, ext: mp3 ? 'mp3' : 'aac', start: a * perFrame, end: b * perFrame };
@@ -457,6 +461,7 @@ async function planMp4(file: Blob): Promise<AudioPlan | null> {
     return {
       kind: 'mp4',
       duration: times[n] / timescale,
+      bytesPerSecond: (sizes.subarray(0, n).reduce((sum, x) => sum + x + 7, 0)) / (times[n] / timescale),
       async cut(start, end, onProgress) {
         const a = at(start), b = Math.max(a, at(end));
         let total = 0;

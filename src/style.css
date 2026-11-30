@@ -966,3 +966,24 @@ details.adv .sub h4 {
   padding: 7px 12px; border-radius: 10px; font-size: 13px; font-weight: 500;
 }
 .transcript-actions button:active { background: var(--accent); color: #fff; border-color: transparent; }
+
+/* ─── Top bar: the 🎙 button, and a blank twin on the left so the title stays centred ─── */
+.icon-btn.ghost { visibility: hidden; pointer-events: none; }
+
+/* ─── Transcribe page ─── */
+.t-file {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--bg-elev-2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 9px 10px; margin-bottom: 8px; font-size: 13px;
+}
+.t-file .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t-file .facts { color: var(--text-faint); font-size: 11px; white-space: nowrap; }
+.t-file .x { color: var(--text-faint); padding: 2px 6px; border-radius: 6px; }
+.t-file .x:active { background: var(--bg-elev); color: var(--text); }
+.t-file.busy { color: var(--text-dim); }
+.t-file .spin {
+  width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
+  border: 2px solid var(--border-strong); border-top-color: var(--text);
+  animation: att-spin 0.8s linear infinite;
+}
+#tsheet .field textarea, #tsheet .field select { width: 100%; }
