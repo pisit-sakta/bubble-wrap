@@ -37,7 +37,7 @@ export interface StreamCallbacks {
   onSearch?: (query?: string) => void;
   // Something the user should know about that isn't an error (e.g. images left out).
   onNotice?: (message: string) => void;
-  onDone: (full: { text: string; thinking?: string; sources?: WebSource[]; searched?: boolean; queries?: string[]; stop?: StopInfo }) => void;
+  onDone: (full: { text: string; thinking?: string; sources?: WebSource[]; searched?: boolean; queries?: string[]; stop?: StopInfo; notice?: string }) => void;
   onError: (error: Error) => void;
 }
 

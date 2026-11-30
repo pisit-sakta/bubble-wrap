@@ -8,6 +8,7 @@ import { streamGemini, geminiReady, activeGeminiModel, fetchGeminiModels, cached
 import { onStatus, getStatus, syncNowManual, startSync, scheduleSync, deleteAllRemote, type SyncStatus } from './sync';
 import type { Attachment, Conversation, Message, Settings } from './types';
 import { getKv, setKv, saveConversation } from './db';
+import { streamTranscription, transcriptFile, clock, partBounds } from './transcribe';
 
 // ─── Helpers ───
 const $ = <T extends Element>(s: string, root: ParentNode = document) => root.querySelector(s) as T | null;
@@ -48,10 +49,6 @@ async function keepAwake(on: boolean) {
 // The browser drops the lock whenever the app leaves the foreground; take it back on return.
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && wantAwake) keepAwake(true); });
 
-const clock = (sec: number) => {
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
-  return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
-};
 // Did a transcript stop well short of its recording? Compares the last timestamp written
 // with the recording's length. Only speaks up when it is clear-cut: a known length, a
 // transcript that uses timestamps throughout, and the last one under 80% of the way in.
@@ -201,6 +198,7 @@ export function mount(root: HTMLElement) {
   $<HTMLButtonElement>('#btn-discard')!.addEventListener('click', () => { drafts.clear(); renderSettingsSheet(); toast('Changes discarded'); });
   getKv<PromptHistory>('promptHistory').then(h => { if (h) promptHistory = h; }).catch(() => {});
   $<HTMLButtonElement>('#btn-new')!.addEventListener('click', async () => {
+    if (replyInFlight()) return;
     await store.newConversation();
     toggleDrawer(false);
     renderChat();
@@ -573,10 +571,12 @@ function renderConvList() {
       const tgt = e.target as HTMLElement;
       if (tgt.dataset.del) {
         e.stopPropagation();
+        if (replyInFlight()) return;
         if (confirm('Delete this conversation?')) await store.deleteCurrentConversation(tgt.dataset.del);
         return;
       }
       const id = it.dataset.id!;
+      if (id !== store.current?.id && replyInFlight()) return;
       await store.selectConversation(id);
       toggleDrawer(false);
       scrollToBottomSoon(true);   // a chat opens at its latest message, wherever the last one was left
@@ -607,7 +607,7 @@ function renderEmptyState(root: HTMLDivElement) {
       <div>
         <div class="logo">${gem ? '✦' : '🫧'}</div>
         <div class="title">${gem ? 'Gemini mode' : 'Start a conversation'}</div>
-        <div class="sub">${gem ? 'Attach a recording with + and get the whole transcript back, however long. /claude to go back.' : 'Anything goes — code, debugging, prose, weird hypotheticals'}</div>
+        <div class="sub">${gem ? (store.settings.gemini_transcribe ? 'Attach a recording with + and send. The transcript comes back as a Markdown file, however long the recording. /claude to go back.' : 'Attach a recording with + and get the whole transcript back, however long. /claude to go back.') : 'Anything goes — code, debugging, prose, weird hypotheticals'}</div>
       </div>
     </div>`;
   msgNodes.clear();
@@ -763,6 +763,7 @@ function msgSig(m: Message): string {
     m.attachments?.length || 0,
     m.webSources?.length || 0,
     m.webSearchQueries?.length || 0,
+    (m.transcripts || []).map(j => `${j.done ? 1 : 0}${j.parts.map(p => (p.flaw ? 'f' : p.done ? 'd' : '-')).join('')}`).join(','),
     m.offerDismissed ? 1 : 0,
     store.settings.chat_mode,   // doc-offer bar visibility depends on the mode → bust cache on toggle
   ].join('|');
@@ -837,7 +838,22 @@ function messageInnerHtml(m: Message, isStreaming: boolean): string {
   const imageHtml = (m.attachments || []).filter(a => a.kind === 'image' && a.dataUrl)
     .map(a => `<img src="${a.dataUrl}" alt="${escHtml(a.name)}" />`).join('');
   const fileHtml = (m.attachments || []).filter(a => a.kind !== 'image')
-    .map(a => `<div class="file-chip"><span>📎</span><span class="name">${escHtml(a.name)}</span><span class="size">${formatBytes(a.size)}</span></div>`).join('');
+    .map(a => `<div class="file-chip"><span>${a.kind === 'media' ? (a.mime.startsWith('video/') ? '🎬' : '🎧') : '📎'}</span><span class="name">${escHtml(a.name)}</span><span class="size">${a.duration ? `${clock(a.duration)} · ` : ''}${formatBytes(a.size)}</span></div>`).join('');
+
+  // Transcription jobs: carry on with an unfinished one, redo doubtful parts, get the file.
+  let transcriptHtml = '';
+  const jobs = m.role === 'assistant' && !isStreaming ? m.transcripts : undefined;
+  if (jobs?.length) {
+    const parts = jobs.flatMap(j => j.parts);
+    const done = parts.filter(p => p.done).length;
+    const flagged = parts.filter(p => p.flaw).length;
+    const again = jobs.some(j => !j.done)
+      ? `▶ Resume${parts.length > 1 ? ` — ${done} of ${parts.length} parts done` : ''}`
+      : flagged ? `↻ Redo flagged part${flagged === 1 ? '' : 's'}` : '';
+    transcriptHtml = `<div class="transcript-actions">${
+      again ? `<button data-action="transcript-resume" data-mid="${m.id}">${again}</button>` : ''}${
+      (m.content || '').trim() ? `<button data-action="transcript-md" data-mid="${m.id}">⬇ Save transcript (.md)</button>` : ''}</div>`;
+  }
 
   const thinkingHtml = m.thinking
     ? `<div class="thinking-toggle">▾ Thoughts</div><div class="thinking">${escHtml(m.thinking)}</div>`
@@ -901,6 +917,7 @@ function messageInnerHtml(m: Message, isStreaming: boolean): string {
     ${fileHtml ? `<div class="files">${fileHtml}</div>` : ''}
     ${(m.content || m.thinking || m.error || isStreaming) ? `<div class="bubble">${thinkingHtml}${bodyHtml}${errHtml}</div>` : ''}
     ${sourcesHtml}
+    ${transcriptHtml}
     ${offerHtml}
     ${navigator}
     ${meta}
@@ -1072,6 +1089,11 @@ async function handleMessageAction(action: string, mid: string) {
   } else if (action === 'dismiss-offer') {
     msg.offerDismissed = true;
     await store.saveCurrent();
+  } else if (action === 'transcript-md') {
+    saveTranscript(msg);
+  } else if (action === 'transcript-resume') {
+    if (store.streaming) { toast('Still working on a reply — stop that one first'); return; }
+    await streamAndAppend(mid, { resume: true });
   } else if (action.startsWith('save-')) {
     await saveReplyAs(action.slice(5), msg);
     msgNodes.get(mid)?.querySelector('.save-menu')?.classList.add('hidden');
@@ -1164,6 +1186,15 @@ function describeStop(stop: StopInfo, hasText: boolean): string {
   return s;
 }
 
+// A reply in flight is written into the chat that is open. Leaving that chat would cut it
+// adrift — for a long transcription, an hour of work with nowhere to land — so moving to
+// another chat waits until the reply is finished or stopped.
+function replyInFlight(): boolean {
+  if (!store.streaming) return false;
+  toast('A reply is still coming in here — let it finish, or stop it first (■)');
+  return true;
+}
+
 // ─── Send / cancel ───
 async function onSendOrCancel() {
   if (store.streaming) {
@@ -1224,7 +1255,7 @@ async function onSendOrCancel() {
   await streamAndAppend();
 }
 
-async function streamAndAppend(reuseAssistantId?: string) {
+async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boolean } = {}) {
   if (!store.current) return;
   const s = store.settings;
   const gem = s.app_mode === 'gemini';
@@ -1246,6 +1277,10 @@ async function streamAndAppend(reuseAssistantId?: string) {
     store.current.messages.push(asstMsg);
     await store.saveCurrent();
   }
+
+  // Resuming a transcript carries on in the same reply: what it has stays, its old notice goes.
+  const resumed = opts.resume ? store.current.messages.find(m => m.id === asstId) : undefined;
+  if (resumed) resumed.error = undefined;
 
   store.streaming = true;
   keepAwake(true);
@@ -1278,7 +1313,7 @@ async function streamAndAppend(reuseAssistantId?: string) {
     toast(`${repaired.unreadable} older image${repaired.unreadable === 1 ? '' : 's'} in this chat couldn't be read and won't be sent`);
   }
 
-  let accText = '';
+  let accText = resumed?.content || '';
   let accThinking = '';
 
   // Throttled DOM updates: at most one per animation frame
@@ -1333,13 +1368,28 @@ async function streamAndAppend(reuseAssistantId?: string) {
     }
     chip.textContent = text;
   };
-  const engine: (st: Settings, h: Message[], sp: string, cb: GeminiCallbacks, sig?: AbortSignal) => Promise<void> = gem ? streamGemini : streamChat;
+  // Transcription mode: a recording attached to the turn being answered is not a question
+  // with a file, it is a job — cut into parts, sent one by one, stitched (transcribe.ts).
+  const turn = historyForApi[historyForApi.length - 1];
+  const transcribing = gem && s.gemini_transcribe && turn?.role === 'user' && !!turn.attachments?.some(a => a.kind === 'media');
+  const earlierJobs = resumed?.transcripts;
+  const engine: (st: Settings, h: Message[], sp: string, cb: GeminiCallbacks, sig?: AbortSignal) => Promise<void> = transcribing
+    ? (st, h, sp, cb, sig) => streamTranscription(st, h, sp, cb, sig, earlierJobs)
+    : gem ? streamGemini : streamChat;
   await engine(
     s,
     historyForApi,
     systemPrompt,
     settling<GeminiCallbacks>({
       onStatus: statusChip,
+      onReplace: (full) => { accText = full; requestFlush(); },
+      onJob: (jobs, save) => {
+        const m = store.current!.messages.find(x => x.id === asstId);
+        if (!m) return;
+        m.transcripts = jobs;
+        // After each part: straight to disk, so a crash costs the part underway at most.
+        if (save) { m.content = accText; saveConversation(store.current!).catch(() => {}); }
+      },
       onText: (delta) => { accText += delta; requestFlush(); },
       onThinking: (delta) => { accThinking += delta; requestFlush(); },
       onNotice: (message) => toast(message),
@@ -1347,7 +1397,7 @@ async function streamAndAppend(reuseAssistantId?: string) {
         statusChip(query ? `🔍 Searching: ${query}` : '🔍 Searching the web…');
         scrollToBottomSoon();
       },
-      onDone: async ({ sources, queries, stop }) => {
+      onDone: async ({ sources, queries, stop, notice }) => {
         // Kill any pending streaming flush so it can't clobber the final render.
         if (raf != null) { cancelAnimationFrame(raf); raf = null; }
         dirty = false;
@@ -1366,9 +1416,11 @@ async function streamAndAppend(reuseAssistantId?: string) {
           store.current!.messages[i].webSearchQueries = queries && queries.length ? queries : undefined;
           // Declines can be muted in Settings once their cause is known; a cut-off or
           // paused reply is always explained.
-          if (stop && (stop.reason !== 'refusal' || store.settings.show_decline_notices)) {
+          if (notice) {
+            store.current!.messages[i].error = notice;
+          } else if (stop && (stop.reason !== 'refusal' || store.settings.show_decline_notices)) {
             store.current!.messages[i].error = describeStop(stop, !!accText);
-          } else if (gem && !stop) {
+          } else if (gem && !stop && !transcribing) {
             const recording = historyForApi[historyForApi.length - 1]?.attachments?.find(a => a.kind === 'media');
             const note = shortTranscriptNote(accText, recording);
             if (note) store.current!.messages[i].error = note;
@@ -1397,6 +1449,9 @@ async function streamAndAppend(reuseAssistantId?: string) {
         scheduleSync(0);
         buzz(4);
         scrollToBottomSoon();
+        // A finished transcript is handed over as a file without being asked for.
+        const finished = i !== -1 ? store.current!.messages[i] : undefined;
+        if (transcribing && finished?.transcripts?.length && finished.transcripts.every(j => j.done) && finished.content.trim()) saveTranscript(finished, true);
       },
       onError: async (err) => {
         // Kill any pending streaming flush so it can't overwrite the error render.
@@ -1435,8 +1490,13 @@ async function onFilesPicked(e: Event) {
   const failed: string[] = [];
   for (const f of files) {   // one at a time — decoding several big photos at once can exhaust a phone
     try {
-      const att = await fileToAttachment(f, { media: store.settings.app_mode === 'gemini' });
+      const gemini = store.settings.app_mode === 'gemini';
+      const att = await fileToAttachment(f, { media: gemini, transcribe: gemini && store.settings.gemini_transcribe });
       pendingAttachments.push(att);
+      if (att.kind === 'media' && gemini && store.settings.gemini_transcribe && att.duration) {
+        const parts = partBounds(att.duration).length - 1;
+        toast(`${att.name} — ${clock(att.duration)}${parts > 1 ? `, will go in ${parts} parts` : ''}`);
+      }
       if (att.unsaved) toast(`${att.name} is too big for this device to keep a copy — it will still send, as long as Bubble stays open.`);
     } catch (e) {
       failed.push(`${f.name || 'file'}: ${(e as Error).message || 'could not be read.'}`);
@@ -1455,7 +1515,7 @@ function renderAttachments() {
       return `<div class="att" data-id="${a.id}"><img src="${a.dataUrl}" alt=""><span class="x" data-x="${a.id}">✕</span></div>`;
     }
     const icon = a.kind === 'pdf' ? '📕' : a.kind === 'media' ? (a.mime.startsWith('video/') ? '🎬' : '🎧') : '📄';
-    return `<div class="att" data-id="${a.id}">${icon}<span class="lbl">${escHtml(a.name)}</span><span class="x" data-x="${a.id}">✕</span></div>`;
+    return `<div class="att" data-id="${a.id}">${icon}<span class="lbl">${escHtml(a.name)}${a.duration ? ` · ${clock(a.duration)}` : ''}</span><span class="x" data-x="${a.id}">✕</span></div>`;
   }).join('') + '<div class="att busy" aria-label="Preparing attachment"><span class="spin"></span></div>'.repeat(attachBusy);
   root.querySelectorAll<HTMLSpanElement>('[data-x]').forEach(el => {
     el.addEventListener('click', (e) => {
@@ -1469,6 +1529,24 @@ function renderAttachments() {
 }
 
 // ─── Export / Import ───
+// The transcript as a Markdown file. `auto` = nobody tapped anything (a job just ended):
+// a download started while the app is in the background is silently dropped by browsers,
+// so that one waits until the app is being looked at again.
+function saveTranscript(m: Message, auto = false) {
+  const go = () => {
+    const file = transcriptFile(m);
+    downloadFile(file.name, file.text, 'text/markdown;charset=utf-8');
+    toast(`Saved “${file.name}” ✓`);
+  };
+  if (!auto || document.visibilityState === 'visible') { go(); return; }
+  const whenBack = () => {
+    if (document.visibilityState !== 'visible') return;
+    document.removeEventListener('visibilitychange', whenBack);
+    go();
+  };
+  document.addEventListener('visibilitychange', whenBack);
+}
+
 function downloadFile(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -1713,6 +1791,7 @@ function renderSettingsSheet() {
           : field('Gemini API URL', 'Already filled in — leave it unless you know you need another.', textInput('gemini_url', s.gemini_url, 'url', NO_MANGLE + ' placeholder="https://generativelanguage.googleapis.com/v1beta"'))
             + field('Gemini API key', 'From aistudio.google.com → Get API key. Stays on this device.', textInput('gemini_api_key', s.gemini_api_key, 'text', NO_MANGLE + ' placeholder="AIzaSy…"'))}
         ${field('Model', 'Refresh pulls the current list from the service, newest first.', `<div style="display:flex;gap:8px;align-items:center"><div style="flex:1;min-width:0" id="gmodel-slot">${selectControl(geminiModelKey(), activeGeminiModel(s), geminiModelOptions())}</div><button class="btn-secondary" id="set-gmodels">Refresh</button></div>`)}
+        ${rowField('Transcription mode', 'A recording you attach is transcribed and saved as a Markdown file. Over an hour, it is cut into 30-minute parts at pauses, sent one after another, and stitched back together. Off = the recording is sent whole, with your message, like any attachment.', toggleControl('gemini_transcribe', s.gemini_transcribe))}
         ${field('Instructions', 'Sent with every Gemini request (your Claude prompts are not). Output length is not a setting here: every reply gets the model\'s full allowance and is continued automatically past it.', textAreaInput('gemini_system_prompt', s.gemini_system_prompt, 5))}
       </div>
     </div>

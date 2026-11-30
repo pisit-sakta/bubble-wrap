@@ -1,6 +1,7 @@
 import type { Attachment, Message } from './types';
 import { fileToDataUrl, fileToText } from './api';
 import { putBlob } from './db';
+import { analyzeAudio } from './audiosplit';
 import { normalizeImage, sniffImageType, looksLikePdf, looksLikeSvg, splitDataUrl, base64ToBlob } from './image';
 
 let pdfjsModule: any = null;
@@ -22,7 +23,7 @@ async function getPdfjs() {
   return lib;
 }
 
-export async function fileToAttachment(file: File, opts: { media?: boolean } = {}): Promise<Attachment> {
+export async function fileToAttachment(file: File, opts: { media?: boolean; transcribe?: boolean } = {}): Promise<Attachment> {
   const id = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
   // What the picker claims the file is. That is frequently empty, or the meaningless
   // application/octet-stream (Android, share sheets), so fall back to the extension —
@@ -41,10 +42,12 @@ export async function fileToAttachment(file: File, opts: { media?: boolean } = {
   if (media) {
     if (!opts.media) throw new Error('audio and video only work in Gemini mode — type /gemini to switch.');
     if (!file.size) throw new Error('the file is empty (0 bytes) — the recording may not have finished saving.');
-    if (file.size > 2 * 1024 * 1024 * 1024) throw new Error(`it is ${formatBytes(file.size)}; Google accepts recordings up to 2 GB. Export it as MP3 or M4A to shrink it.`);
-    const duration = await mediaDuration(file);
-    // Gemini reads audio at 32 tokens a second and takes at most 9.5 hours in one request.
-    if (duration && duration > 9.5 * 3600) throw new Error('it runs longer than 9.5 hours, the most Gemini takes in one request. Split the recording in two.');
+    // In transcription mode the file's own index says exactly how long it runs, and whether
+    // it can be cut into parts. A file that can is never uploaded whole, so Google's 2 GB
+    // ceiling on a single upload only matters for one that can't.
+    const plan = opts.transcribe ? await analyzeAudio(file) : null;
+    if (!plan && file.size > 2 * 1024 * 1024 * 1024) throw new Error(`it is ${formatBytes(file.size)}; Google accepts recordings up to 2 GB. Export it as MP3 or M4A to shrink it.`);
+    const duration = plan?.duration ?? await mediaDuration(file);
     const stored = await putBlob(id, file);
     return { ...base, mime: media, kind: 'media', duration, ...(stored ? {} : { unsaved: true }) } as Attachment;
   }

@@ -134,7 +134,7 @@ class Store {
     this.current!.messages.push(m);
     this.current!.updatedAt = Date.now();
     if (this.current!.messages.length === 1 && m.role === 'user') {
-      this.current!.title = (m.content || '(message)').slice(0, 60);
+      this.current!.title = (m.content || m.attachments?.[0]?.name || '(message)').slice(0, 60);
     }
     await this.saveCurrent();
   }
@@ -164,6 +164,7 @@ class Store {
       thinking: m.thinking,
       attachments: m.attachments,
       webSources: m.webSources,
+      transcripts: m.transcripts,
       webSearchQueries: m.webSearchQueries,
       offerDismissed: m.offerDismissed,
       createdAt: m.createdAt,
@@ -176,6 +177,7 @@ class Store {
       thinking: newPatch.thinking ?? undefined,
       attachments: newPatch.attachments ?? m.attachments,
       webSources: undefined,
+      transcripts: undefined,
       webSearchQueries: undefined,
       offerDismissed: undefined,
       createdAt: Date.now(),
@@ -210,6 +212,7 @@ class Store {
       thinking: m.thinking,
       attachments: m.attachments,
       webSources: m.webSources,
+      transcripts: m.transcripts,
       webSearchQueries: m.webSearchQueries,
       offerDismissed: m.offerDismissed,
       error: m.error,
@@ -222,6 +225,7 @@ class Store {
     m.thinking = v.thinking;
     m.attachments = v.attachments;
     m.webSources = v.webSources;
+    m.transcripts = v.transcripts;
     m.webSearchQueries = v.webSearchQueries;
     m.offerDismissed = v.offerDismissed;
     m.error = v.error;
@@ -245,6 +249,7 @@ class Store {
       thinking: m.thinking,
       attachments: m.attachments,
       webSources: m.webSources,
+      transcripts: m.transcripts,
       webSearchQueries: m.webSearchQueries,
       offerDismissed: m.offerDismissed,
       createdAt: m.createdAt,
@@ -256,6 +261,7 @@ class Store {
     m.content = '';
     m.thinking = undefined;
     m.webSources = undefined;
+    m.transcripts = undefined;
     m.webSearchQueries = undefined;
     m.offerDismissed = undefined;
     m.error = undefined;
@@ -277,6 +283,7 @@ class Store {
       thinking: m.thinking,
       attachments: m.attachments,
       webSources: m.webSources,
+      transcripts: m.transcripts,
       webSearchQueries: m.webSearchQueries,
       offerDismissed: m.offerDismissed,
       createdAt: m.createdAt,

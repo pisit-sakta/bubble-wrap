@@ -63,6 +63,10 @@ export async function deleteConversation(id: string): Promise<void> {
 // to store a 600 MB recording (storage quota) — that must not stop it being sent now.
 const liveBlobs = new Map<string, Blob>();
 
+// A part cut from a recording: wanted for one upload, never worth writing to disk.
+export function holdBlob(id: string, blob: Blob): void { liveBlobs.set(id, blob); }
+export function releaseBlob(id: string): void { liveBlobs.delete(id); }
+
 // → false when the device would not store it: usable this session, gone after a restart.
 export async function putBlob(id: string, blob: Blob): Promise<boolean> {
   liveBlobs.set(id, blob);

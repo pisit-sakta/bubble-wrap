@@ -5,7 +5,7 @@
 //   • every request asks for the model's full output allowance;
 //   • when a reply still hits that ceiling, the next request picks up exactly where it
 //     stopped, and the pieces are stitched into one message. Repeat until finished.
-import type { Settings, Message, Attachment } from './types';
+import type { Settings, Message, Attachment, TranscriptJob } from './types';
 import type { StreamCallbacks, StopInfo } from './api';
 import { splitDataUrl, sniffBase64 } from './image';
 import { getBlob, getKv, setKv } from './db';
@@ -15,6 +15,10 @@ export interface GeminiModel { id: string; out?: number }   // out = output toke
 export interface GeminiCallbacks extends StreamCallbacks {
   // A line of progress to show in the reply while nothing is streaming yet ('' clears it).
   onStatus?: (status: string) => void;
+  // Transcription mode builds its reply out of parts, so it sets the whole text at once
+  // (onText only appends) and hands over the job's state to keep with the reply.
+  onReplace?: (text: string) => void;
+  onJob?: (jobs: TranscriptJob[], save: boolean) => void;
 }
 
 // How many times one reply may be extended. At ~65k tokens a piece this is millions of
@@ -65,19 +69,39 @@ function sleep(seconds: number, signal?: AbortSignal): Promise<void> {
 async function sturdyFetch(what: string, make: () => Promise<Response>, cb: GeminiCallbacks, signal?: AbortSignal): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
     let problem: string;
+    let wait = BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
     try {
       const resp = await make();
       if (resp.ok || !RETRY_STATUS.has(resp.status)) return resp;
       if (attempt >= BACKOFF.length) return resp;   // out of patience: let the caller report it
-      problem = resp.status === 429 ? 'rate limit reached' : `the service is busy (HTTP ${resp.status})`;
+      problem = `the service is busy (HTTP ${resp.status})`;
+      if (resp.status === 429) {
+        // A rate limit says when it lifts ("retry in 34s"). Waiting exactly that long
+        // beats guessing — and matters when a recording goes up part after part on a
+        // key with a per-minute allowance. A wait measured in hours is a daily quota:
+        // no point holding on, report it and let the job be resumed later.
+        const told = await retryAfter(resp);
+        if (told > 150) return resp;
+        if (told) wait = Math.max(wait, Math.ceil(told) + 1);
+        problem = 'rate limit reached';
+      }
       resp.body?.cancel().catch(() => {});
     } catch (e) {
       if (isAbort(e) || !(e instanceof TypeError) || attempt >= BACKOFF.length) throw e;
       problem = 'connection lost';
     }
-    cb.onStatus?.(`↻ ${what}: ${problem} — trying again in ${BACKOFF[attempt]}s…`);
-    await sleep(BACKOFF[attempt], signal);
+    cb.onStatus?.(`↻ ${what}: ${problem} — trying again in ${wait}s…`);
+    await sleep(wait, signal);
   }
+}
+
+// Seconds a 429 asks to wait, from wherever it says so; 0 when it doesn't.
+async function retryAfter(resp: Response): Promise<number> {
+  const header = Number(resp.headers.get('retry-after'));
+  if (header > 0) return header;
+  const raw = await resp.clone().text().catch(() => '');
+  const m = /"retryDelay"\s*:\s*"([\d.]+)s"/.exec(raw) || /retry in ([\d.]+)\s*s/i.exec(raw);
+  return m ? Number(m[1]) || 0 : 0;
 }
 
 async function failure(resp: Response, what: string): Promise<Error> {
@@ -161,7 +185,7 @@ async function uploadToGoogle(s: Settings, a: Attachment, blob: Blob, cb: Gemini
         'X-Goog-Upload-Protocol': 'resumable',
         'X-Goog-Upload-Command': 'start',
         'X-Goog-Upload-Header-Content-Length': String(blob.size),
-        'X-Goog-Upload-Header-Content-Type': a.mime,
+        'X-Goog-Upload-Header-Content-Type': googleMime(a.mime),
         'Content-Type': 'application/json',
       },
       body: meta,
@@ -233,7 +257,7 @@ async function uploadToGoogle(s: Settings, a: Attachment, blob: Blob, cb: Gemini
   const multipart = () => {
     const boundary = `bubble${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
     const body = new Blob([
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${a.mime}\r\n\r\n`,
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${googleMime(a.mime)}\r\n\r\n`,
       blob,
       `\r\n--${boundary}--`,
     ]);
@@ -289,9 +313,15 @@ type Part =
   | { t: 'media'; a: Attachment; blob?: Blob };
 interface Turn { role: 'user' | 'model'; parts: Part[] }
 
+// The type names Google's documentation lists, where they differ from the standard ones.
+const googleMime = (mime: string) => (mime === 'audio/mpeg' ? 'audio/mp3' : mime);
+
 async function gatherTurns(messages: Message[]): Promise<Turn[]> {
   const turns: Turn[] = [];
   let imageBytes = 0;
+  // A recording that has been transcribed is in the conversation as text. Sending its
+  // audio again with every follow-up question would re-upload hours of sound for nothing.
+  const transcribed = new Set(messages.flatMap(m => (m.transcripts || []).filter(j => j.parts.some(p => p.done)).map(j => j.attachmentId)));
   // Newest first, so when images outgrow one request it is the oldest that are left out.
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
@@ -299,7 +329,9 @@ async function gatherTurns(messages: Message[]): Promise<Turn[]> {
     const parts: Part[] = [];
     const notes: string[] = [];
     for (const a of m.attachments || []) {
-      if (a.kind === 'media') {
+      if (a.kind === 'media' && transcribed.has(a.id)) {
+        notes.push(`[recording "${a.name}"${a.duration ? ` (${Math.round(a.duration / 60)} min)` : ''} is not attached again: its transcript is the reply that follows]`);
+      } else if (a.kind === 'media') {
         const usable = !!a.fileUri && (a.fileExpires || 0) > Date.now();
         const blob = await getBlob(a.id).catch(() => undefined);
         if (blob || usable) parts.push({ t: 'media', a, blob });
@@ -404,7 +436,7 @@ export async function streamGemini(
             parts: t.parts.map((p): any =>
               p.t === 'text' ? { text: p.text }
               : p.t === 'inline' ? { inlineData: { mimeType: p.mime, data: p.b64 } }
-              : { fileData: { mimeType: p.a.mime, fileUri: p.a.fileUri } }),
+              : { fileData: { mimeType: googleMime(p.a.mime), fileUri: p.a.fileUri } }),
           })),
           // The content filters are adjustable settings on this API, and at their defaults
           // they cut transcripts short whenever a meeting touches a rough subject.
@@ -426,6 +458,7 @@ export async function streamGemini(
           if (ok && !(force && p.blob)) continue;
           if (!p.blob) throw new Error(`"${p.a.name}" was uploaded with a different API key and is no longer stored on this device — attach it again.`);
           if (p.blob.size > FILES_API_MAX) throw new Error(`"${p.a.name}" is ${mb(p.blob.size)}; Google accepts files up to 2 GB.`);
+          if ((p.a.duration || 0) > 9.5 * 3600) throw new Error(`"${p.a.name}" runs longer than 9.5 hours, the most Gemini takes in one request.`);
           await uploadToGoogle(settings, p.a, p.blob, cb, signal);
         }
       }
