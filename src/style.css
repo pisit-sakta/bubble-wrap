@@ -941,6 +941,10 @@ details.adv .sub h4 {
 }
 :root[data-mode="gemini"] .composer .send-btn.active,
 :root[data-mode="gemini"] .composer .send-btn.streaming { background: var(--spark); border-color: transparent; color: #fff; }
+:root[data-mode="gemini"] .composer .prompt-chips .chip.empty.on {
+  background: rgba(77, 139, 245, 0.45);
+  border-color: rgba(77, 139, 245, 0.6);
+}
 :root[data-mode="gemini"] .claude-only { display: none; }
 .model-toggle select { width: 100%; }
 .model-toggle select { padding: 8px 10px; font-family: var(--font-mono); font-size: 13px; color: var(--text); }

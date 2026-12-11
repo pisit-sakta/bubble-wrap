@@ -361,9 +361,6 @@ function renderPromptChips() {
   const root = $<HTMLDivElement>('#prompt-chips');
   if (!root) return;
   const s = store.settings;
-  // The System / Style prompts are written for Claude. Gemini mode has its own
-  // instructions box in Settings and ignores these, so don't offer switches that do nothing.
-  if (s.app_mode === 'gemini') { root.innerHTML = ''; return; }
   const chips = [
     { key: 'system_prompt' as const, name: 'System', body: s.system_prompt, on: s.system_prompt_enabled, enabledKey: 'system_prompt_enabled' as const },
     { key: 'userstyle1' as const, name: s.userstyle1_name || 'Style 1', body: s.userstyle1, on: s.userstyle1_enabled, enabledKey: 'userstyle1_enabled' as const },
@@ -371,7 +368,7 @@ function renderPromptChips() {
   ];
   root.innerHTML = chips.map(c => {
     const empty = !c.body || !c.body.trim();
-    return `<button class="chip ${c.on ? 'on' : ''} ${empty ? 'empty' : ''}" data-toggle-prompt="${c.enabledKey}" title="${c.on ? 'On — tap to disable' : 'Off — tap to enable'}">${escHtml(c.name)}</button>`;
+    return `<button type="button" class="chip ${c.on ? 'on' : ''} ${empty ? 'empty' : ''}" aria-pressed="${c.on}" data-toggle-prompt="${c.enabledKey}" title="${c.on ? 'On — tap to disable' : 'Off — tap to enable'}">${escHtml(c.name)}</button>`;
   }).join('');
   root.querySelectorAll<HTMLButtonElement>('[data-toggle-prompt]').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -390,10 +387,6 @@ function effectiveSystemPrompt(): string {
   if (store.current?.compactionSummary) {
     parts.push(`<previous_conversation_summary>\n${store.current.compactionSummary}\n</previous_conversation_summary>`);
   }
-  // Gemini chat runs without a standing prompt. (The Claude prompts are written for
-  // Claude, and the transcript instructions belong to the Transcribe page alone — told
-  // "never summarize", a chat would refuse to summarize.)
-  if (s.app_mode === 'gemini') return parts.join('\n\n');
   if (s.system_prompt_enabled && s.system_prompt?.trim()) parts.push(s.system_prompt.trim());
   if (s.userstyle1_enabled && s.userstyle1?.trim()) parts.push(s.userstyle1.trim());
   if (s.userstyle2_enabled && s.userstyle2?.trim()) parts.push(s.userstyle2.trim());
@@ -2020,7 +2013,7 @@ function renderSettingsSheet() {
           : field('Gemini API URL', 'Already filled in — leave it unless you know you need another.', textInput('gemini_url', s.gemini_url, 'url', NO_MANGLE + ' placeholder="https://generativelanguage.googleapis.com/v1beta"'))
             + field('Gemini API key', 'From aistudio.google.com → Get API key. Stays on this device.', textInput('gemini_api_key', s.gemini_api_key, 'text', NO_MANGLE + ' placeholder="AIzaSy…"'))}
         ${field('Model', 'Refresh pulls the current list from the service, newest first.', `<div style="display:flex;gap:8px;align-items:center"><div style="flex:1;min-width:0" id="gmodel-slot">${selectControl(geminiModelKey(), activeGeminiModel(s), geminiModelOptions())}</div><button class="btn-secondary" id="set-gmodels">Refresh</button></div>`)}
-        ${field('Transcript instructions', 'How 🎙 Transcribe writes a transcript: speakers, timestamps, how literal. Not used when chatting with Gemini.', textAreaInput('gemini_system_prompt', s.gemini_system_prompt, 5))}
+        ${field('Transcript instructions', 'How 🎙 Transcribe writes a transcript: speakers, timestamps, how literal. Regular Gemini chat uses Active Prompts + the chips above the chat box.', textAreaInput('gemini_system_prompt', s.gemini_system_prompt, 5))}
       </div>
     </div>
 
