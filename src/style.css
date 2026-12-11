@@ -897,6 +897,7 @@ details.adv .sub h4 {
 .seg-control .seg:active { transform: scale(0.96); }
 .seg-control.wide { display: flex; width: 100%; margin-top: 6px; }
 .seg-control.wide .seg { flex: 1; text-align: center; padding: 7px 4px; }
+.popover .seg-control.wide { margin-top: 0; background: var(--bg-elev); }
 
 /* ─── Gemini mode (/gemini) — Google's palette: cool neutrals, blue accent, the
        blue→violet→rose sparkle gradient on the bits that should feel alive ─── */

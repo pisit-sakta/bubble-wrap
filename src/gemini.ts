@@ -61,26 +61,58 @@ export function activeGeminiModel(s: Settings): string {
 export class TooLarge extends Error {}
 
 export interface GeminiOptions {
-  // 'max' = the most reasoning the model offers; 'high' = one notch under that.
-  thinking?: 'max' | 'high';
+  // Full 5-tier effort matching Settings.thinking_effort ('off' = fastest / minimal, no thoughts block).
+  thinking?: Settings['thinking_effort'];
+  // Enable live Google Search grounding (Google API) or web search plugin (OpenRouter).
+  webSearch?: boolean;
 }
 
 // ── Thinking effort ──
-// "Maximum" is spelled differently on every model: Gemini 4 Neon and Hydrogen call it
-// xhigh, Carbon and Argon stop at high, the 2.5 line takes a token budget instead, and
-// some take nothing at all. A table of that would be stale by the next release. So: ask
-// for the most, and each time the API refuses the setting, step down one. A refusal
-// comes straight back and costs nothing, and what a model accepted is remembered for
-// the rest of the session.
-const GOOGLE_RUNGS: { tier: number; set: Record<string, unknown> | null }[] = [
-  { tier: 3, set: { thinkingLevel: 'xhigh' } }, { tier: 3, set: { thinkingLevel: 'XHIGH' } },
-  { tier: 2, set: { thinkingLevel: 'high' } }, { tier: 2, set: { thinkingLevel: 'HIGH' } },
-  { tier: 1, set: { thinkingBudget: 32768 } }, { tier: 1, set: { thinkingBudget: 24576 } }, { tier: 1, set: { thinkingBudget: -1 } },
-  { tier: 0, set: null },
-];
-const OPENROUTER_RUNGS: typeof GOOGLE_RUNGS = [
-  { tier: 3, set: { effort: 'xhigh' } }, { tier: 2, set: { effort: 'high' } }, { tier: 0, set: null },
-];
+// Gemini models spell reasoning depth differently across generations:
+//   • Gemini 4 Neon & Hydrogen: LOW, MEDIUM, HIGH (default), XHIGH
+//   • Gemini 4 Carbon & Argon, Gemini 3.8 Flash: LOW, MEDIUM (default), HIGH
+//   • Gemini 3.6 / 3.5 Flash(-Lite): MINIMAL, LOW, MEDIUM, HIGH
+//   • Gemini 2.5 line: integer thinkingBudget (0 = off, -1 = dynamic, up to 32768)
+// For any chosen effort tier we build an ordered fallback ladder and remember the first
+// rung each model accepts for the rest of the session — zero stale model tables, and
+// zero wasted retries where known model families have documented floors/ceilings.
+type ThinkingRung = Record<string, unknown> | null;
+
+function buildThinkingRungs(
+  effort: Settings['thinking_effort'] | undefined,
+  model: string,
+  viaOpenRouter: boolean,
+): ThinkingRung[] {
+  if (!effort) return [null];
+  if (viaOpenRouter) {
+    if (effort === 'off') return [{ effort: 'minimal', exclude: true }, { effort: 'low', exclude: true }, null];
+    if (effort === 'low') return [{ effort: 'low' }, null];
+    if (effort === 'medium') return [{ effort: 'medium' }, { effort: 'low' }, null];
+    if (effort === 'high') return [{ effort: 'high' }, null];
+    return [{ effort: 'xhigh' }, { effort: 'high' }, null];
+  }
+  const isGem4Or38 = /gemini-(4|3\.8)/i.test(model);
+  const capsAtHigh = /gemini-4-(carbon|argon)|gemini-3\./i.test(model);
+  if (effort === 'off') {
+    // Gemini 4 and 3.8 reject MINIMAL and thinkingBudget: 0 — LOW is their fastest mode.
+    return isGem4Or38
+      ? [{ thinkingLevel: 'LOW' }, null]
+      : [{ thinkingLevel: 'MINIMAL' }, { thinkingBudget: 0 }, { thinkingLevel: 'LOW' }, null];
+  }
+  if (effort === 'low') {
+    return [{ thinkingLevel: 'LOW' }, { thinkingBudget: 2048 }, null];
+  }
+  if (effort === 'medium') {
+    return [{ thinkingLevel: 'MEDIUM' }, { thinkingLevel: 'LOW' }, { thinkingBudget: 8192 }, { thinkingBudget: -1 }, null];
+  }
+  if (effort === 'high') {
+    return [{ thinkingLevel: 'HIGH' }, { thinkingBudget: 24576 }, { thinkingBudget: -1 }, null];
+  }
+  // 'max' (Ultra)
+  return capsAtHigh
+    ? [{ thinkingLevel: 'HIGH' }, { thinkingBudget: 32768 }, { thinkingBudget: 24576 }, { thinkingBudget: -1 }, null]
+    : [{ thinkingLevel: 'XHIGH' }, { thinkingLevel: 'HIGH' }, { thinkingBudget: 32768 }, { thinkingBudget: 24576 }, { thinkingBudget: -1 }, null];
+}
 const acceptedRung = new Map<string, number>();
 
 // Errors worth trying again: the connection dropped, or the service said "busy".
@@ -404,16 +436,34 @@ export async function streamGemini(
 ): Promise<void> {
   const viaOpenRouter = settings.gemini_source === 'openrouter';
   const model = activeGeminiModel(settings);
-  const rungs = viaOpenRouter ? OPENROUTER_RUNGS : GOOGLE_RUNGS;
-  const ceiling = opts.thinking === 'max' ? 3 : opts.thinking === 'high' ? 2 : -1;   // -1: leave thinking to the model
-  const rungKey = `${viaOpenRouter ? 'or' : 'g'}:${model}:${ceiling}`;
-  let rung = ceiling < 0 ? -1 : acceptedRung.get(rungKey) ?? rungs.findIndex(r => r.tier <= ceiling);
+  const effort = opts.thinking;
+  const showThoughts = !!effort && effort !== 'off' && settings.show_thoughts !== false;
+  const rungs = buildThinkingRungs(effort, model, viaOpenRouter);
+  const rungKey = `${viaOpenRouter ? 'or' : 'g'}:${model}:${effort || 'auto'}`;
+  let rung = !effort ? -1 : (acceptedRung.get(rungKey) ?? 0);
   let steppedDown = false;
-  const thinking = () => (rung >= 0 ? rungs[rung].set : null);
+  const thinking = () => (rung >= 0 && rung < rungs.length ? rungs[rung] : null);
+  let useWebSearch = !!opts.webSearch;
   // Deep thinking can mean minutes before the first word. Don't mistake it for a dead line.
-  const idleMinutes = ceiling >= 0 ? 12 : 5;
+  const idleMinutes = effort === 'max' || effort === 'high' ? 12 : 5;
   let allText = '';
   let allThinking = '';
+  const sources: { url: string; title?: string }[] = [];
+  const seenUrls = new Set<string>();
+  const queries: string[] = [];
+  const seenQueries = new Set<string>();
+  const addSource = (url?: string, title?: string) => {
+    if (!url || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    sources.push({ url, title });
+  };
+  const addQuery = (q?: string) => {
+    const clean = (q || '').trim();
+    if (!clean || seenQueries.has(clean)) return;
+    seenQueries.add(clean);
+    queries.push(clean);
+    cb.onSearch?.(clean);
+  };
   let stop: StopInfo | undefined;
 
   try {
@@ -473,6 +523,7 @@ export async function streamGemini(
         const body: any = { model, messages: msgs, stream: true };
         body.max_tokens = orMax;
         if (thinking()) body.reasoning = thinking();
+        if (useWebSearch) body.plugins = [{ id: 'web' }];
         return body;
       };
     } else {
@@ -493,11 +544,14 @@ export async function streamGemini(
             .map(c => ({ category: `HARM_CATEGORY_${c}`, threshold: 'BLOCK_NONE' })),
         };
         if (systemPrompt.trim()) body.systemInstruction = { parts: [{ text: systemPrompt }] };
+        if (useWebSearch) body.tools = [{ googleSearch: {} }];
         const config: any = {};
         if (outLimit) config.maxOutputTokens = outLimit;
-        // Thought summaries are asked for too: they keep the stream visibly alive
-        // through a long think, and show what it is doing.
-        if (thinking()) config.thinkingConfig = { ...thinking(), includeThoughts: true };
+        // Thought summaries keep the stream visibly alive through a long think and populate
+        // the collapsible "Thoughts" block when thinking effort is above Off.
+        if (thinking()) {
+          config.thinkingConfig = showThoughts ? { ...thinking(), includeThoughts: true } : { ...thinking() };
+        }
         if (Object.keys(config).length) body.generationConfig = config;
         return body;
       };
@@ -557,8 +611,14 @@ export async function streamGemini(
           throw new Error(`OpenRouter says this key is out of credit${afford ? ` (it can pay for about ${afford.toLocaleString()} more tokens)` : ''}. Add credits or raise the key's limit at openrouter.ai, then press Resume — nothing done so far is lost.`);
         }
         // The thinking setting isn't one this model takes: next one down.
-        if (rung >= 0 && rung < rungs.length - 1 && resp.status === 400 && /think|reasoning|effort/i.test(err.message)) {
+        if (rung >= 0 && rung < rungs.length - 1 && resp.status === 400 && /think|reasoning|effort|budget|level/i.test(err.message)) {
           rung++;
+          round--;
+          continue;
+        }
+        // Older/specialized model rejected Google Search grounding or web plugin: retry without it.
+        if (useWebSearch && resp.status === 400 && /tool|google_?search|grounding|plugin/i.test(err.message)) {
+          useWebSearch = false;
           round--;
           continue;
         }
@@ -603,7 +663,7 @@ export async function streamGemini(
           looping = /([\s\S]{12,300}?)\1{11,}$/.test(allText.slice(-4000));
         }
       };
-      const think = (text: string) => { if (text) { allThinking += text; cb.onThinking?.(text); } };
+      const think = (text: string) => { if (text && showThoughts) { allThinking += text; cb.onThinking?.(text); } };
 
       let finish = '';
       let blocked = '';
@@ -648,6 +708,18 @@ export async function streamGemini(
                 if (p.thought) think(p.text);
                 else { produced += p.text.length; emit(p.text); }
               }
+              const gm = cand.groundingMetadata;
+              if (gm) {
+                if (Array.isArray(gm.webSearchQueries)) {
+                  if (! gm.webSearchQueries.length && !queries.length) cb.onSearch?.();
+                  for (const q of gm.webSearchQueries) if (typeof q === 'string') addQuery(q);
+                }
+                if (Array.isArray(gm.groundingChunks)) {
+                  for (const ch of gm.groundingChunks) {
+                    if (ch?.web?.uri) addSource(ch.web.uri, ch.web.title);
+                  }
+                }
+              }
               if (cand.finishReason) finish = cand.finishReason;
             }
             // OpenRouter
@@ -656,6 +728,10 @@ export async function streamGemini(
               const d = choice.delta || {};
               if (typeof d.content === 'string') { produced += d.content.length; emit(d.content); }
               if (typeof d.reasoning === 'string') think(d.reasoning);
+              const anns = d.annotations || choice.message?.annotations;
+              if (Array.isArray(anns)) {
+                for (const a of anns) addSource(a?.url_citation?.url || a?.url, a?.url_citation?.title || a?.title);
+              }
               if (choice.finish_reason) finish = choice.native_finish_reason === 'MAX_TOKENS' ? 'MAX_TOKENS' : choice.finish_reason;
             }
           }
@@ -691,14 +767,11 @@ export async function streamGemini(
       // Cut off without writing a word: the whole allowance went on thinking. Thinking as
       // hard as possible is no use if it leaves no room for the answer, so drop one level
       // and ask once more.
-      if (!produced && rung >= 0 && !steppedDown) {
-        const lower = rungs.findIndex((r, i) => i > rung && r.tier < rungs[rung].tier);
-        if (lower > 0) {
-          rung = lower;
-          steppedDown = true;
-          cb.onStatus?.('↻ All of the output allowance went on thinking — asking again with a little less…');
-          continue;
-        }
+      if (!produced && rung >= 0 && rung < rungs.length - 1 && !steppedDown) {
+        rung++;
+        steppedDown = true;
+        cb.onStatus?.('↻ All of the output allowance went on thinking — asking again with a little less…');
+        continue;
       }
       // Still nothing (or no end in sight): asking again would loop without progress.
       if (!produced || round >= MAX_ROUNDS) { stop = { reason: 'length' }; break; }
@@ -706,11 +779,24 @@ export async function streamGemini(
     }
 
     cb.onStatus?.('');
-    cb.onDone({ text: allText, thinking: allThinking || undefined, stop });
+    cb.onDone({
+      text: allText,
+      thinking: allThinking || undefined,
+      sources: sources.length ? sources : undefined,
+      searched: sources.length > 0 || queries.length > 0 || undefined,
+      queries: queries.length ? queries : undefined,
+      stop,
+    });
   } catch (e) {
     cb.onStatus?.('');
     if (isAbort(e)) {
-      cb.onDone({ text: allText, thinking: allThinking || undefined });
+      cb.onDone({
+        text: allText,
+        thinking: allThinking || undefined,
+        sources: sources.length ? sources : undefined,
+        searched: sources.length > 0 || queries.length > 0 || undefined,
+        queries: queries.length ? queries : undefined,
+      });
       return;
     }
     // A network failure that outlasted every retry reaches here as the browser's bare

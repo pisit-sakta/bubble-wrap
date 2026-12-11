@@ -14,7 +14,7 @@ export default defineConfig({
       manifest: {
         name: 'Bubble',
         short_name: 'Bubble',
-        description: 'A clean Claude chat client',
+        description: 'A clean Claude & Gemini chat client',
         theme_color: '#1a1a1a',
         background_color: '#171717',
         display: 'standalone',

@@ -108,10 +108,14 @@ export function mount(root: HTMLElement) {
           <div class="model-toggle" id="model-toggle"></div>
         </div>
         <div class="popover-section">
+          <div class="popover-label">Thinking effort</div>
+          <div class="seg-control wide" id="popover-effort"></div>
+        </div>
+        <div class="popover-section">
           <div class="popover-label">This conversation</div>
           <div class="token-row" id="token-row"></div>
         </div>
-        <div class="popover-section claude-only">
+        <div class="popover-section">
           <button class="popover-btn" id="btn-compact-now">📦 Compact conversation</button>
           <div class="popover-hint">Summarizes via <span id="compact-model-name"></span> and replaces history. You can also type <code>/compact</code>.</div>
         </div>
@@ -122,13 +126,13 @@ export function mount(root: HTMLElement) {
             <button class="popover-btn ghost" id="btn-export-json">⬇ JSON</button>
           </div>
         </div>
-        <div class="popover-section claude-only">
+        <div class="popover-section">
           <div class="popover-label">Web search</div>
           <button class="ws-row" id="btn-ws-toggle" type="button">
-            <span class="ws-txt">🔍 Let Claude search the web</span>
+            <span class="ws-txt" id="ws-txt">🔍 Let Claude search the web</span>
             <span class="toggle" id="ws-toggle-el"></span>
           </button>
-          <div class="popover-hint">Claude decides when to search — ask something current, or say “search the web for…”. Requires proxy support.</div>
+          <div class="popover-hint" id="ws-hint">Claude decides when to search — ask something current, or say “search the web for…”. Requires proxy support.</div>
         </div>
       </div>
 
@@ -323,7 +327,7 @@ async function setMode(mode: Settings['app_mode']) {
   if (mode === 'claude') { toast('Back to Claude 🫧'); return; }
   await loadGeminiModels(false).catch(() => {});
   if (geminiReady(store.settings)) {
-    toast('Gemini mode ✦ — attach a recording and go');
+    toast('Gemini mode ✦');
     if (!geminiModels.length) loadGeminiModels(true).catch(() => {});
   } else {
     // First visit: nothing works without a key, so go straight to where it is entered.
@@ -436,6 +440,24 @@ function renderModelPopover() {
       buzz();
     });
   }
+  const effortRow = $<HTMLDivElement>('#popover-effort');
+  if (effortRow) {
+    effortRow.innerHTML = ([['off', 'Off'], ['low', 'Low'], ['medium', 'Med'], ['high', 'High'], ['max', 'Ultra']] as const)
+      .map(([v, l]) => `<button type="button" class="seg ${s.thinking_effort === v ? 'on' : ''}" aria-pressed="${s.thinking_effort === v}" data-pop-effort="${v}">${l}</button>`)
+      .join('');
+    effortRow.querySelectorAll<HTMLButtonElement>('[data-pop-effort]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const pick = btn.dataset.popEffort as Settings['thinking_effort'];
+        effortRow.querySelectorAll<HTMLButtonElement>('[data-pop-effort]').forEach(b => {
+          b.classList.toggle('on', b === btn);
+          b.setAttribute('aria-pressed', String(b === btn));
+        });
+        await store.updateSettings({ thinking_effort: pick });
+        buzz();
+      });
+    });
+  }
   const tokens = totalConversationTokens();
   const tokRow = $<HTMLDivElement>('#token-row');
   if (tokRow) {
@@ -445,7 +467,21 @@ function renderModelPopover() {
     `;
   }
   const cmName = $<HTMLSpanElement>('#compact-model-name');
-  if (cmName) cmName.textContent = s.compact_model;
+  if (cmName) cmName.textContent = gem ? activeGeminiModel(s) : s.compact_model;
+  const wsTxt = $<HTMLSpanElement>('#ws-txt');
+  if (wsTxt) {
+    wsTxt.textContent = gem
+      ? (s.gemini_source === 'openrouter' ? '🔍 Let Gemini search the web' : '🔍 Let Gemini search Google')
+      : '🔍 Let Claude search the web';
+  }
+  const wsHint = $<HTMLDivElement>('#ws-hint');
+  if (wsHint) {
+    wsHint.textContent = gem
+      ? (s.gemini_source === 'openrouter'
+          ? 'Gemini searches the web via OpenRouter and cites sources under the reply.'
+          : 'Gemini decides when to ground answers in live Google Search and cites sources.')
+      : 'Claude decides when to search — ask something current, or say “search the web for…”. Requires proxy support.';
+  }
   $<HTMLSpanElement>('#ws-toggle-el')?.classList.toggle('on', !!s.enable_web_search);
 }
 
@@ -453,7 +489,6 @@ function renderModelPopover() {
 let compacting = false;
 async function runCompact() {
   if (compacting) return;
-  if (store.settings.app_mode === 'gemini') { toast('Compact runs on Claude — type /claude first'); return; }
   if (!store.current || !store.current.messages.length) {
     toast('Nothing to compact yet', 'info');
     return;
@@ -461,11 +496,19 @@ async function runCompact() {
   if (store.streaming) { toast('Wait for the current response to finish', 'error'); return; }
 
   const s = store.settings;
-  if (!s.reverse_proxy || !s.proxy_password) {
-    toast('Set the proxy URL + password in Settings first', 'error');
-    return;
+  const gem = s.app_mode === 'gemini';
+  if (gem) {
+    if (!geminiReady(s)) {
+      toast('Paste your API key in Settings → Gemini first', 'error');
+      return;
+    }
+  } else {
+    if (!s.reverse_proxy || !s.proxy_password) {
+      toast('Set the proxy URL + password in Settings first', 'error');
+      return;
+    }
+    if (!s.compact_model) { toast('No compact model set', 'error'); return; }
   }
-  if (!s.compact_model) { toast('No compact model set', 'error'); return; }
 
   compacting = true;
   const beforeTokens = totalConversationTokens();
@@ -496,27 +539,43 @@ Output ONLY the summary as plain prose. Do NOT greet, do NOT comment, do NOT res
 ${conversationText}
 </conversation>`;
 
-  const { streamChat } = await import('./api');
   let summary = '';
   try {
-    await new Promise<void>((resolve, reject) => {
-      streamChat(
-        { ...store.settings, claude_model: s.compact_model, stream_openai: false, openai_max_tokens: 8000 },
-        [{ id: 'compact-input', role: 'user', content: compactPrompt, createdAt: Date.now() }],
-        '',
-        {
-          onText: (delta) => { summary += delta; },
-          onDone: ({ text }) => { if (!summary && text) summary = text; resolve(); },
-          onError: (e) => reject(e),
-        },
-      );
-    });
+    if (gem) {
+      await new Promise<void>((resolve, reject) => {
+        streamGemini(
+          s,
+          [{ id: 'compact-input', role: 'user', content: compactPrompt, createdAt: Date.now() }],
+          '',
+          {
+            onText: (delta) => { summary += delta; },
+            onDone: ({ text }) => { if (!summary && text) summary = text; resolve(); },
+            onError: (e) => reject(e),
+          },
+          undefined,
+          { thinking: 'medium' },
+        );
+      });
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        streamChat(
+          { ...store.settings, claude_model: s.compact_model, stream_openai: false, openai_max_tokens: 8000 },
+          [{ id: 'compact-input', role: 'user', content: compactPrompt, createdAt: Date.now() }],
+          '',
+          {
+            onText: (delta) => { summary += delta; },
+            onDone: ({ text }) => { if (!summary && text) summary = text; resolve(); },
+            onError: (e) => reject(e),
+          },
+        );
+      });
+    }
   } catch (e) {
     compacting = false;
     const err = (e as Error).message || String(e);
     console.error('Compact failed:', e);
     // Surface a hint when the model name looks like the culprit
-    const hint = /model|404|invalid_request_error/i.test(err)
+    const hint = !gem && /model|404|invalid_request_error/i.test(err)
       ? `\n\nHint: your proxy may not recognize "${s.compact_model}". Try setting a different "Compact model" in Settings → Advanced (or sync from SillyTavern).`
       : '';
     toast(`Compact failed (tap to dismiss):\n${err}${hint}`, 'error');
@@ -1304,6 +1363,9 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
     return;
   }
 
+  if (!transcribing && !writingUp) {
+    store.current.model = gem ? activeGeminiModel(s) : s.claude_model;
+  }
   let asstId: string;
   if (reuseAssistantId) {
     asstId = reuseAssistantId;
@@ -1412,7 +1474,8 @@ async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boole
   const engine: (st: Settings, h: Message[], sp: string, cb: GeminiCallbacks, sig?: AbortSignal) => Promise<void> = transcribing
     ? (st, h, sp, cb, sig) => streamTranscription(st, h, sp, cb, sig, earlierJobs, deep)
     : writingUp ? (st, h, sp, cb, sig) => streamGemini(st, h, sp, cb, sig, deep)
-    : gem ? streamGemini : streamChat;
+    : gem ? (st, h, sp, cb, sig) => streamGemini(st, h, sp, cb, sig, { thinking: st.thinking_effort, webSearch: !!st.enable_web_search })
+    : streamChat;
   await engine(
     s,
     historyForApi,
@@ -1644,8 +1707,10 @@ function fenceFor(s: string): string {
 
 function conversationToMarkdown(c: Conversation): string {
   const out: string[] = [];
+  const model = c.model || (store.settings.app_mode === 'gemini' ? activeGeminiModel(store.settings) : store.settings.claude_model);
+  const isGem = /(^|\/)gemini/i.test(model) || (!c.model && store.settings.app_mode === 'gemini');
   out.push(`# ${c.title || 'Untitled chat'}`, '');
-  out.push(`*Exported ${new Date().toLocaleString()} · model \`${c.model || store.settings.claude_model}\`*`, '');
+  out.push(`*Exported ${new Date().toLocaleString()} · model \`${model}\`*`, '');
   if (c.compactionSummary) {
     out.push('> **Conversation summary (compacted):**');
     for (const ln of c.compactionSummary.split('\n')) out.push('> ' + ln);
@@ -1653,7 +1718,7 @@ function conversationToMarkdown(c: Conversation): string {
   }
   for (const m of c.messages) {
     if (m.role === 'system') continue;
-    out.push(`### ${m.role === 'user' ? '🧑 You' : '🫧 Claude'}`);
+    out.push(`### ${m.role === 'user' ? '🧑 You' : (isGem ? '✦ Gemini' : '🫧 Claude')}`);
     const atts = m.attachments || [];
     // Name in a code span (with backticks neutralised) so filenames with markdown chars stay intact.
     if (atts.length) out.push(atts.map(a => `📎 \`${(a.name || '').replace(/`/g, "'")}\` (${a.kind})`).join(' · '), '');
@@ -2031,7 +2096,7 @@ function renderSettingsSheet() {
     <div class="sect">
       <h3>Thinking</h3>
       <div class="group">
-        ${field('Extended thinking', 'Off = fastest. Higher = more reasoning before answering (slower). Reasoning shows in a collapsible "Thoughts" block. Claude models only.', `<div class="seg-control wide" id="effort-control">${
+        ${field('Extended thinking', 'Off = fastest (minimal thinking, no Thoughts block). Higher = deeper reasoning before answering, shown in a collapsible "Thoughts" block.', `<div class="seg-control wide" id="effort-control">${
           ([['off', 'Off'], ['low', 'Low'], ['medium', 'Med'], ['high', 'High'], ['max', 'Ultra']] as const).map(([v, l]) =>
             `<button class="seg ${s.thinking_effort === v ? 'on' : ''}" data-effort-pick="${v}">${l}</button>`
           ).join('')
