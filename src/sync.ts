@@ -4,6 +4,7 @@
 import { store } from './state';
 import type { Conversation, Settings } from './types';
 import { getKv, setKv, listConversations } from './db';
+import { withStyles } from './styles';
 
 // Settings that must stay device-local and never leave this machine.
 const LOCAL_KEYS: (keyof Settings)[] = [
@@ -180,7 +181,8 @@ async function syncNow(): Promise<void> {
     if (data) {
       const merged: any = { ...store.settings, ...data };
       for (const k of LOCAL_KEYS) merged[k] = store.settings[k]; // never overwrite local secrets
-      await store.updateSettings(merged, { syncedAt: rsMeta!.syncTs });
+      // The other device may run a build from before styles were a list (styles.ts).
+      await store.updateSettings(withStyles(merged), { syncedAt: rsMeta!.syncTs });
     }
   } else if (pushSettings) {
     const out: any = { ...store.settings };

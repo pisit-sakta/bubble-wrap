@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // Prompts
   system_prompt: '',
   system_prompt_enabled: false,
+  userstyles: [],
   userstyle1_name: 'Style 1',
   userstyle1: '',
   userstyle1_enabled: false,

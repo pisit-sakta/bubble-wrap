@@ -49,6 +49,9 @@ export interface Settings {
   // ── Prompts ──
   system_prompt: string;          // Bubble-specific: system message used by default
   system_prompt_enabled: boolean;
+  userstyles: UserStyle[];        // as many as wanted, in the order they are sent (styles.ts)
+  // The two fixed slots the list replaced. Still written — as a copy of the styles with
+  // the ids 'style1' and 'style2' — for a device that has not picked up this build yet.
   userstyle1_name: string;
   userstyle1: string;
   userstyle1_enabled: boolean;
@@ -105,6 +108,14 @@ export interface Settings {
   sync_url: string;       // PocketBase base URL, e.g. https://bubble-pb.up.railway.app
   sync_email: string;
   sync_password: string;
+}
+
+// A named block of instructions that can be switched on and off above the message box.
+export interface UserStyle {
+  id: string;
+  name: string;
+  body: string;
+  enabled: boolean;
 }
 
 export interface Attachment {

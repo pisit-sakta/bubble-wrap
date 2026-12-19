@@ -250,12 +250,31 @@ a { color: var(--accent); text-decoration: none; }
   background: var(--bg);
 }
 
+/* One row. More chips than fit scroll sideways (no scrollbar: it is a strip of pills, and
+   the faded end says there is more that way) rather than stacking up over the chat. */
 .composer .prompt-chips {
-  display: flex; gap: 6px; flex-wrap: wrap;
+  display: flex; gap: 6px; flex-wrap: nowrap;
+  overflow-x: auto; overscroll-behavior-x: contain;
+  scrollbar-width: none;
   margin-bottom: 8px;
+  --fade: 30px;
+}
+.composer .prompt-chips::-webkit-scrollbar { display: none; }
+.composer .prompt-chips.more-right {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent);
+}
+.composer .prompt-chips.more-left {
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - var(--fade)), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - var(--fade)), transparent);
+}
+.composer .prompt-chips.more-left.more-right {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent);
 }
 .composer .prompt-chips:empty { display: none; }
 .composer .prompt-chips .chip {
+  max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 11px; padding: 4px 10px;
   border-radius: 16px;
   border: 1px solid var(--border-strong);
@@ -962,6 +981,51 @@ details.adv .sub h4 {
 .save-bar.nudge { animation: save-nudge 0.4s var(--ease); }
 @keyframes save-nudge { 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }
 .field select.history { margin-top: 6px; font-size: 12px; color: var(--text-dim); }
+
+/* ─── Settings: user styles ─── */
+.sect-note { font-size: 12px; line-height: 1.45; color: var(--text-faint); margin: -4px 2px 10px; }
+.style-card { margin-bottom: 10px; }
+.style-card .field.row { gap: 8px; }
+.style-card .fold {
+  width: 28px; height: 28px; flex-shrink: 0; border-radius: 8px;
+  color: var(--text-faint); font-size: 13px;
+  transition: transform 0.2s var(--ease);
+}
+.style-card .fold:active { background: var(--bg-elev-2); }
+.style-card.shut .fold { transform: rotate(-90deg); }
+.style-card .field input.style-name { flex: 1; min-width: 0; margin-top: 0; font-weight: 600; }
+/* Folded shut: the name, the switch, and one line of what it says. */
+.style-card .style-peek { display: none; }
+.style-card.shut .style-peek {
+  display: block; width: 100%; text-align: left;
+  padding: 0 14px 12px 50px;
+  font-size: 12px; color: var(--text-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.style-card.shut .style-body { display: none; }
+.style-card.shut .field.row { border-bottom: none; padding-bottom: 8px; }
+.style-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.style-actions .grow { flex: 1; }
+.mini {
+  background: var(--bg-elev-2); color: var(--text-dim);
+  padding: 6px 11px; border-radius: 8px; font-size: 12px; font-weight: 500;
+}
+.mini:active { background: var(--bg); }
+.mini:disabled { opacity: 0.35; cursor: default; }
+.mini.danger { color: var(--danger); }
+.style-gone {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 10px; padding: 9px 10px 9px 14px;
+  border: 1px dashed var(--border-strong); border-radius: 14px;
+  font-size: 12px; color: var(--text-dim);
+}
+.style-gone span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.style-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.style-foot select {
+  flex: 1; min-width: 200px;
+  background: var(--bg-elev); border-radius: 10px; padding: 10px 12px;
+  font-size: 12px; color: var(--text-dim);
+}
 
 /* ─── Transcription jobs: resume / save buttons under the reply ─── */
 .transcript-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 4px 2px; }

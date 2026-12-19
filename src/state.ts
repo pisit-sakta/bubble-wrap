@@ -1,5 +1,6 @@
 import type { Settings, Conversation, Message, MessageVariant } from './types';
 import { DEFAULT_SETTINGS, RETIRED_GEMINI } from './defaults';
+import { withStyles, styleSlots } from './styles';
 import {
   loadSettings, saveSettings,
   listConversations, getConversation, saveConversation, deleteConversation,
@@ -28,7 +29,9 @@ class Store {
 
   async init() {
     const saved = await loadSettings();
-    if (saved) this.settings = { ...DEFAULT_SETTINGS, ...saved };
+    // `userstyles` is passed as stored — missing, if an older build wrote these settings —
+    // so the default empty list cannot pass for "no styles" (styles.ts builds the real one).
+    if (saved) this.settings = withStyles({ ...DEFAULT_SETTINGS, ...saved, userstyles: saved.userstyles });
     // A stored choice of a since-retired model would be silently rerouted by Google to a
     // different one; move it to the current default instead.
     this.settings.openrouter_model = (this.settings.openrouter_model || '').replace(/:batch$/, '') || DEFAULT_SETTINGS.openrouter_model;
@@ -45,6 +48,8 @@ class Store {
 
   async updateSettings(patch: Partial<Settings>, opts?: { syncedAt?: number }) {
     this.settings = { ...this.settings, ...patch };
+    // The two old style slots are kept as a copy of the list, for older builds (styles.ts).
+    if (patch.userstyles) this.settings = { ...this.settings, ...styleSlots(this.settings.userstyles) };
     await saveSettings(this.settings);
     if (opts?.syncedAt !== undefined) {
       // Applying remote settings — record their timestamp, don't echo back.
