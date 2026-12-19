@@ -916,6 +916,7 @@ details.adv .sub h4 {
 .seg-control .seg:active { transform: scale(0.96); }
 .seg-control.wide { display: flex; width: 100%; margin-top: 6px; }
 .seg-control.wide .seg { flex: 1; text-align: center; padding: 7px 4px; }
+.popover .seg-control.wide { margin-top: 0; background: var(--bg-elev); }
 
 /* ─── Gemini mode (/gemini) — Google's palette: cool neutrals, blue accent, the
        blue→violet→rose sparkle gradient on the bits that should feel alive ─── */
@@ -960,8 +961,11 @@ details.adv .sub h4 {
 }
 :root[data-mode="gemini"] .composer .send-btn.active,
 :root[data-mode="gemini"] .composer .send-btn.streaming { background: var(--spark); border-color: transparent; color: #fff; }
+:root[data-mode="gemini"] .composer .prompt-chips .chip.empty.on {
+  background: rgba(77, 139, 245, 0.45);
+  border-color: rgba(77, 139, 245, 0.6);
+}
 :root[data-mode="gemini"] .claude-only { display: none; }
-:root[data-mode="gemini"] .composer .prompt-chips .chip.empty.on { background: rgba(77, 139, 245, 0.45); border-color: rgba(77, 139, 245, 0.6); }
 .model-toggle select { width: 100%; }
 .model-toggle select { padding: 8px 10px; font-family: var(--font-mono); font-size: 13px; color: var(--text); }
 :root[data-mode="gemini"] .chat-empty .logo { filter: none; color: #9b72cb; }
