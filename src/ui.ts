@@ -6,7 +6,8 @@ import { CLAUDE_MODELS, GEMINI_MODELS, OPENROUTER_GEMINI_MODELS } from './defaul
 import { applyTheme, applyMode, type ThemePref } from './theme';
 import { streamGemini, geminiReady, activeGeminiModel, fetchGeminiModels, cachedGeminiModels, type GeminiCallbacks, type GeminiOptions } from './gemini';
 import { onStatus, getStatus, syncNowManual, startSync, scheduleSync, deleteAllRemote, type SyncStatus } from './sync';
-import type { Attachment, Conversation, Message, Settings } from './types';
+import type { Attachment, Conversation, Message, Settings, UserStyle } from './types';
+import { styleName, sameStyles } from './styles';
 import { getKv, setKv, saveConversation, dropBlob } from './db';
 import { streamTranscription, transcriptFile, clock, plannedParts, safeStem, WRITEUP_SYSTEM } from './transcribe';
 
@@ -203,13 +204,23 @@ export function mount(root: HTMLElement) {
   });
   $<HTMLButtonElement>('#btn-close-drawer')!.addEventListener('click', () => toggleDrawer(false));
   $<HTMLButtonElement>('#btn-settings')!.addEventListener('click', () => { renderSettingsSheet(); toggleSheet(true); });
+  // The row of prompt chips scrolls sideways. A mouse wheel only turns one way, so let it.
+  const chipRow = $<HTMLDivElement>('#prompt-chips')!;
+  chipRow.addEventListener('scroll', chipEdges, { passive: true });
+  chipRow.addEventListener('wheel', (e) => {
+    if (chipRow.scrollWidth <= chipRow.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+    chipRow.scrollLeft += e.deltaY;
+    e.preventDefault();
+  }, { passive: false });
+  window.addEventListener('resize', chipEdges);
   $<HTMLButtonElement>('#btn-close-sheet')!.addEventListener('click', closeSheet);
   $<HTMLButtonElement>('#scrim')!.addEventListener('click', () => { toggleDrawer(false); toggleTSheet(false); closeSheet(); });
   $<HTMLButtonElement>('#btn-transcribe')!.addEventListener('click', openTranscribe);
   $<HTMLButtonElement>('#btn-close-tsheet')!.addEventListener('click', () => toggleTSheet(false));
   $<HTMLButtonElement>('#btn-save')!.addEventListener('click', saveDrafts);
-  $<HTMLButtonElement>('#btn-discard')!.addEventListener('click', () => { drafts.clear(); renderSettingsSheet(); toast('Changes discarded'); });
-  getKv<PromptHistory>('promptHistory').then(h => { if (h) promptHistory = h; }).catch(() => {});
+  $<HTMLButtonElement>('#btn-discard')!.addEventListener('click', () => { drafts.clear(); goneStyles = []; redrawSheet(); toast('Changes discarded'); });
+  getKv<PromptHistory>('promptHistory').then(h => { if (h) promptHistory = adoptHistory(h); }).catch(() => {});
+  getKv<RemovedStyle[]>('removedStyles').then(r => { if (Array.isArray(r)) removedStyles = r; }).catch(() => {});
   $<HTMLButtonElement>('#btn-new')!.addEventListener('click', async () => {
     if (replyInFlight()) return;
     await store.newConversation();
@@ -356,31 +367,47 @@ function formatTokens(n: number): string {
   return `${Math.round(n / 1000)}k`;
 }
 
-// ─── Prompt chips (1 system + 2 userstyle, toggleable inline) ───
+// ─── Prompt chips (the system prompt + every user style, toggleable inline) ───
+// One row. With more styles than fit it scrolls sideways rather than stacking up over
+// the conversation; a fade at either end says there is more that way.
+let chipsHtml = '';
 function renderPromptChips() {
   const root = $<HTMLDivElement>('#prompt-chips');
   if (!root) return;
   const s = store.settings;
-  // The System / Style prompts are written for Claude. Gemini mode has its own
-  // instructions box in Settings and ignores these, so don't offer switches that do nothing.
-  if (s.app_mode === 'gemini') { root.innerHTML = ''; return; }
   const chips = [
-    { key: 'system_prompt' as const, name: 'System', body: s.system_prompt, on: s.system_prompt_enabled, enabledKey: 'system_prompt_enabled' as const },
-    { key: 'userstyle1' as const, name: s.userstyle1_name || 'Style 1', body: s.userstyle1, on: s.userstyle1_enabled, enabledKey: 'userstyle1_enabled' as const },
-    { key: 'userstyle2' as const, name: s.userstyle2_name || 'Style 2', body: s.userstyle2, on: s.userstyle2_enabled, enabledKey: 'userstyle2_enabled' as const },
+    { id: 'system_prompt_enabled', name: 'System', body: s.system_prompt, on: s.system_prompt_enabled },
+    ...s.userstyles.map((st, i) => ({ id: `style:${st.id}`, name: styleName(st, i), body: st.body, on: st.enabled })),
   ];
-  root.innerHTML = chips.map(c => {
+  const html = chips.map(c => {
     const empty = !c.body || !c.body.trim();
-    return `<button class="chip ${c.on ? 'on' : ''} ${empty ? 'empty' : ''}" data-toggle-prompt="${c.enabledKey}" title="${c.on ? 'On — tap to disable' : 'Off — tap to enable'}">${escHtml(c.name)}</button>`;
+    return `<button class="chip ${c.on ? 'on' : ''} ${empty ? 'empty' : ''}" data-toggle-prompt="${escHtml(c.id)}" title="${escHtml(c.name)} — ${empty ? 'nothing written in it yet' : c.on ? 'on, tap to switch off' : 'off, tap to switch on'}">${escHtml(c.name)}</button>`;
   }).join('');
-  root.querySelectorAll<HTMLButtonElement>('[data-toggle-prompt]').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const key = btn.dataset.togglePrompt!;
-      const next = !((store.settings as any)[key]);
-      await store.updateSettings({ [key]: next } as any);
-      buzz();
+  // This runs on every store change (each chunk of a streaming reply included). Leave the
+  // row alone unless it differs, and never let a redraw throw the scroll back to the start.
+  if (html !== chipsHtml || !root.childElementCount) {
+    const x = root.scrollLeft;
+    root.innerHTML = chipsHtml = html;
+    root.scrollLeft = x;
+    root.querySelectorAll<HTMLButtonElement>('[data-toggle-prompt]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.togglePrompt!;
+        if (id.startsWith('style:')) {
+          await store.updateSettings({ userstyles: store.settings.userstyles.map(st => `style:${st.id}` === id ? { ...st, enabled: !st.enabled } : st) });
+        } else {
+          await store.updateSettings({ system_prompt_enabled: !store.settings.system_prompt_enabled });
+        }
+        buzz();
+      });
     });
-  });
+  }
+  chipEdges();
+}
+function chipEdges() {
+  const root = $<HTMLDivElement>('#prompt-chips');
+  if (!root) return;
+  root.classList.toggle('more-left', root.scrollLeft > 2);
+  root.classList.toggle('more-right', root.scrollLeft + root.clientWidth < root.scrollWidth - 2);
 }
 
 // ─── Effective system prompt ───
@@ -390,13 +417,11 @@ function effectiveSystemPrompt(): string {
   if (store.current?.compactionSummary) {
     parts.push(`<previous_conversation_summary>\n${store.current.compactionSummary}\n</previous_conversation_summary>`);
   }
-  // Gemini chat runs without a standing prompt. (The Claude prompts are written for
-  // Claude, and the transcript instructions belong to the Transcribe page alone — told
-  // "never summarize", a chat would refuse to summarize.)
-  if (s.app_mode === 'gemini') return parts.join('\n\n');
+  // Whatever is switched on goes to the engine the chat is using, Claude or Gemini alike.
+  // (The Transcribe page is separate: a transcript and its write-up have instructions of
+  // their own, and a style meant for chatting has no business in meeting minutes.)
   if (s.system_prompt_enabled && s.system_prompt?.trim()) parts.push(s.system_prompt.trim());
-  if (s.userstyle1_enabled && s.userstyle1?.trim()) parts.push(s.userstyle1.trim());
-  if (s.userstyle2_enabled && s.userstyle2?.trim()) parts.push(s.userstyle2.trim());
+  for (const st of s.userstyles) if (st.enabled && st.body.trim()) parts.push(st.body.trim());
   return parts.join('\n\n');
 }
 
@@ -1898,45 +1923,145 @@ function toggleSheet(open: boolean) {
 // was written to disk, and to sync, before it could be noticed.
 const drafts = new Map<keyof Settings, any>();
 // And for when the slip gets saved anyway: the previous text of each prompt is kept.
-type PromptHistory = Partial<Record<keyof Settings, { at: number; text: string }[]>>;
+// Filed under the setting's name, or for a user style under `style:` + its id.
+type PromptHistory = Record<string, { at: number; text: string }[]>;
 let promptHistory: PromptHistory = {};
-const PROMPT_KEYS: (keyof Settings)[] = ['system_prompt', 'userstyle1', 'userstyle2', 'gemini_system_prompt'];
+const PROMPT_KEYS: (keyof Settings)[] = ['system_prompt', 'gemini_system_prompt'];
 const HISTORY_KEEP = 30;
+const styleKey = (id: string) => `style:${id}`;
+// The two styles that used to be fixed slots had their versions filed under the slot.
+function adoptHistory(h: PromptHistory): PromptHistory {
+  for (const n of [1, 2]) {
+    const old = h[`userstyle${n}`];
+    if (!old) continue;
+    h[styleKey(`style${n}`)] = [...(h[styleKey(`style${n}`)] || []), ...old].slice(0, HISTORY_KEEP);
+    delete h[`userstyle${n}`];
+  }
+  return h;
+}
+
+// ─── User styles: a list, edited as one draft ───
+// The draft of the list (drafts 'userstyles') is the whole list as it would be saved:
+// styles added, removed, renamed, rewritten and reordered, none of it stored until Save.
+// A style taken off the list is not thrown away by Save either — it goes on a short list
+// of removed styles, to be brought back whole.
+type RemovedStyle = { at: number; style: UserStyle };
+let removedStyles: RemovedStyle[] = [];
+const REMOVED_KEEP = 20;
+// Removed since the last Save: shown as "will be removed", each with an Undo.
+let goneStyles: { style: UserStyle; at: number }[] = [];
+// Which style cards are folded open. Unless said otherwise: all of them, up to three styles.
+const styleOpen = new Map<string, boolean>();
+// The stored list as it stood when the current draft of it was begun (see mergedStyles).
+let styleBase: UserStyle[] | null = null;
+
+function draftStyles(): UserStyle[] {
+  return (drafts.get('userstyles') as UserStyle[] | undefined) ?? store.settings.userstyles;
+}
+function setDraftStyles(next: UserStyle[]) {
+  if (!drafts.has('userstyles')) styleBase = store.settings.userstyles;
+  // Back to what is stored = no longer a change.
+  if (sameStyles(next, store.settings.userstyles)) drafts.delete('userstyles'); else drafts.set('userstyles', next);
+  updateSaveBar();
+}
+// The list to store when a draft is saved. Normally the draft itself. But the stored list
+// can change under an open draft — sync brings in what another device did — and then the
+// draft, being a copy of the whole list, would quietly undo that. So: what was changed
+// here is kept as drafted; what was left alone here is taken as it stands now; and a
+// style that turned up in the meantime stays.
+function mergedStyles(base: UserStyle[], draft: UserStyle[], now: UserStyle[]): UserStyle[] {
+  if (sameStyles(base, now)) return draft;
+  const out: UserStyle[] = [];
+  for (const d of draft) {
+    const b = base.find(x => x.id === d.id);
+    const untouched = !!b && b.name === d.name && b.body === d.body && b.enabled === d.enabled;
+    if (!untouched) { out.push(d); continue; }
+    const cur = now.find(x => x.id === d.id);
+    if (cur) out.push(cur);   // and if it is gone now, it was removed elsewhere: stay gone
+  }
+  for (const cur of now) if (!base.some(x => x.id === cur.id) && !out.some(x => x.id === cur.id)) out.push(cur);
+  return out;
+}
+// How many styles a draft of the list adds, removes or alters. (Only reordered: one.)
+function styleChanges(draft: UserStyle[]): number {
+  const stored = store.settings.userstyles;
+  let n = stored.filter(o => !draft.some(d => d.id === o.id)).length;
+  for (const d of draft) {
+    const o = stored.find(x => x.id === d.id);
+    if (!o || o.name !== d.name || o.body !== d.body || o.enabled !== d.enabled) n++;
+  }
+  return n || 1;
+}
 
 // Settings as they would be if the draft were saved — for actions inside the sheet
 // (Refresh models) that should use the key just pasted, saved or not.
 function draftSettings(): Settings {
   return { ...store.settings, ...Object.fromEntries(drafts) } as Settings;
 }
+// A style added and removed again without a save in between changes nothing stored, but
+// what was typed in it is still waiting on Save (kept, to be brought back) or Discard.
+const unsaved = () => drafts.size > 0 || goneStyles.length > 0;
 function updateSaveBar() {
-  $('#save-bar')?.classList.toggle('hidden', drafts.size === 0);
+  let n = 0;
+  for (const [key, val] of drafts) n += key === 'userstyles' ? styleChanges(val as UserStyle[]) : 1;
+  n ||= goneStyles.length;
+  $('#save-bar')?.classList.toggle('hidden', !unsaved());
   const lbl = $('#save-bar-label');
-  if (lbl) lbl.textContent = `${drafts.size} unsaved change${drafts.size === 1 ? '' : 's'}`;
+  if (lbl) lbl.textContent = `${n} unsaved change${n === 1 ? '' : 's'}`;
 }
 async function saveDrafts() {
-  if (!drafts.size) return;
+  if (!unsaved()) return;
   const patch = Object.fromEntries(drafts) as Partial<Settings>;
   let kept = false;
-  for (const key of PROMPT_KEYS) {
-    const old = store.settings[key] as string;
-    if (!(key in patch) || !old?.trim() || old === patch[key]) continue;
+  const file = (key: string, old: string, now: string | undefined) => {
+    if (!old?.trim() || old === now) return;
     promptHistory[key] = [{ at: Date.now(), text: old }, ...(promptHistory[key] || []).filter(v => v.text !== old)].slice(0, HISTORY_KEEP);
     kept = true;
+  };
+  for (const key of PROMPT_KEYS) if (key in patch) file(key, store.settings[key] as string, patch[key] as string);
+
+  const stored = store.settings.userstyles;
+  if (patch.userstyles) patch.userstyles = mergedStyles(styleBase ?? stored, patch.userstyles, stored);
+  const next = patch.userstyles ?? stored;
+  // Styles this save takes off the list — each as it read when Remove was pressed, which
+  // can be a later text than the one last saved.
+  const gone = new Map<string, UserStyle>();
+  for (const st of stored) if (!next.some(x => x.id === st.id)) gone.set(st.id, st);
+  for (const g of goneStyles) if (!next.some(x => x.id === g.style.id)) gone.set(g.style.id, g.style);
+  for (const old of stored) file(styleKey(old.id), old.body, (next.find(x => x.id === old.id) ?? gone.get(old.id))?.body);
+  let bin = removedStyles;
+  if (gone.size || removedStyles.some(r => next.some(x => x.id === r.style.id))) {
+    bin = [
+      ...[...gone.values()].filter(st => st.body.trim()).map(style => ({ at: Date.now(), style })),
+      // …and one that has been brought back is no longer a removed style.
+      ...removedStyles.filter(r => !gone.has(r.style.id) && !next.some(x => x.id === r.style.id)),
+    ].slice(0, REMOVED_KEEP);
   }
   try {
     if (kept) await setKv('promptHistory', promptHistory);
-    await store.updateSettings(patch);
+    if (bin !== removedStyles) await setKv('removedStyles', bin);
+    if (drafts.size) await store.updateSettings(patch);
   } catch (e) {
     toast(`Couldn't save: ${(e as Error).message || e}`, 'error');
     return;
   }
+  removedStyles = bin;
+  goneStyles = [];
   drafts.clear();
-  renderSettingsSheet();
+  redrawSheet();
   toast('Saved ✓');
   buzz();
 }
+// Rebuild the sheet where it stands. A rebuild on its own throws the view back to the
+// top — after Save, that was a long scroll back down to the style being worked on.
+function redrawSheet() {
+  const body = $<HTMLDivElement>('#sheet-body');
+  const top = body?.scrollTop ?? 0;
+  renderSettingsSheet();
+  if (body) body.scrollTop = top;
+}
 function closeSheet() {
-  if (drafts.size && $('#sheet')!.classList.contains('open')) {
+  if (unsaved() && $('#sheet')!.classList.contains('open')) {
     toast('Unsaved changes — Save or Discard first');
     const bar = $('#save-bar')!;
     bar.classList.remove('nudge'); void (bar as HTMLElement).offsetWidth; bar.classList.add('nudge');
@@ -1975,13 +2100,155 @@ const NO_MANGLE = 'autocapitalize="off" autocorrect="off" autocomplete="off" spe
 function numberInput(key: string, value: number) {
   return `<input type="number" data-bind="${key}" value="${value}" />`;
 }
+const whenText = (at: number) => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+// The menu of a prompt's earlier versions (nothing, when it has none).
+function historySelect(key: string, attr = 'data-history') {
+  const versions = promptHistory[key] || [];
+  if (!versions.length) return '';
+  return `<select class="history" ${attr}="${escHtml(key)}"><option value="">↩ Earlier versions (${versions.length})…</option>${versions.map((v, i) =>
+    `<option value="${i}">${escHtml(whenText(v.at))} · ${v.text.length.toLocaleString()} chars · ${escHtml(v.text.slice(0, 40).replace(/\s+/g, ' '))}…</option>`).join('')}</select>`;
+}
 function textAreaInput(key: string, value: string, rows = 4) {
-  const versions = promptHistory[key as keyof Settings] || [];
-  const history = versions.length
-    ? `<select class="history" data-history="${key}"><option value="">↩ Earlier versions (${versions.length})…</option>${versions.map((v, i) =>
-        `<option value="${i}">${escHtml(new Date(v.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))} · ${v.text.length.toLocaleString()} chars · ${escHtml(v.text.slice(0, 40).replace(/\s+/g, ' '))}…</option>`).join('')}</select>`
-    : '';
-  return `<textarea data-bind="${key}" rows="${rows}">${escHtml(String(value ?? ''))}</textarea>${history}`;
+  return `<textarea data-bind="${key}" rows="${rows}">${escHtml(String(value ?? ''))}</textarea>${historySelect(key)}`;
+}
+
+// The list of user styles inside the Settings sheet. Redrawn on its own when a style is
+// added, removed or moved — typing never redraws it, so the cursor stays where it is.
+function renderStyles() {
+  const slot = $<HTMLDivElement>('#styles-slot');
+  if (!slot) return;
+  const list = draftStyles();
+  const peek = (body: string) => body.trim() ? body.trim().replace(/\s+/g, ' ').slice(0, 300) : 'Nothing written yet';
+  const cardOf = (id: string) => slot.querySelector<HTMLDivElement>(`.style-card[data-style="${CSS.escape(id)}"]`);
+  slot.innerHTML = `
+    ${list.map((st, i) => {
+      const open = styleOpen.get(st.id) ?? list.length <= 3;
+      styleOpen.set(st.id, open);   // from here on it stays as it is until its arrow is pressed
+      return `
+      <div class="group style-card ${open ? '' : 'shut'}" data-style="${escHtml(st.id)}">
+        <div class="field row">
+          <button class="fold" data-style-fold aria-expanded="${open}" aria-label="Show or hide this style's text" title="Show or hide the text">▾</button>
+          <input type="text" class="style-name" data-style-field="name" value="${escHtml(st.name)}" placeholder="Style ${i + 1}" aria-label="Style name" />
+          <div class="toggle ${st.enabled ? 'on' : ''}" data-style-toggle title="On = sent along with every message"></div>
+        </div>
+        <button class="style-peek" data-style-fold title="Show the text">${escHtml(peek(st.body))}</button>
+        <div class="field style-body">
+          <textarea data-style-field="body" rows="6" placeholder="What this style tells the model: tone, format, rules…">${escHtml(st.body)}</textarea>
+          ${historySelect(styleKey(st.id), 'data-style-history')}
+          <div class="style-actions">
+            <button class="mini" data-style-move="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up" title="Move up — styles are sent, and shown above the message box, in this order">↑</button>
+            <button class="mini" data-style-move="1" ${i === list.length - 1 ? 'disabled' : ''} aria-label="Move down" title="Move down">↓</button>
+            <span class="grow"></span>
+            <button class="mini danger" data-style-remove>Remove</button>
+          </div>
+        </div>
+      </div>`;
+    }).join('')}
+    ${goneStyles.map((g, i) => `
+      <div class="style-gone"><span>“${escHtml(styleName(g.style, g.at))}” will be removed when you save</span><button class="mini" data-style-undo="${i}">Undo</button></div>`).join('')}
+    <div class="style-foot">
+      <button class="btn-secondary" id="style-add">＋ Add style</button>
+      ${removedStyles.length ? `<select id="style-restore" aria-label="Bring back a removed style"><option value="">↩ Bring back a removed style (${removedStyles.length})…</option>${removedStyles.map((r, i) =>
+        `<option value="${i}">${escHtml(r.style.name.trim() || 'Unnamed')} · removed ${escHtml(whenText(r.at))} · ${r.style.body.length.toLocaleString()} chars</option>`).join('')}</select>` : ''}
+    </div>`;
+
+  slot.querySelectorAll<HTMLDivElement>('.style-card').forEach(card => {
+    const id = card.dataset.style!;
+    const edit = (patch: Partial<UserStyle>) => setDraftStyles(draftStyles().map(st => st.id === id ? { ...st, ...patch } : st));
+    card.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-style-field]').forEach(el => {
+      el.addEventListener('input', () => edit({ [el.dataset.styleField as 'name' | 'body']: el.value }));
+    });
+    card.querySelectorAll<HTMLButtonElement>('[data-style-fold]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const open = card.classList.contains('shut');
+        styleOpen.set(id, open);
+        card.classList.toggle('shut', !open);
+        card.querySelector('.fold')!.setAttribute('aria-expanded', String(open));
+        const ta = card.querySelector<HTMLTextAreaElement>('textarea')!;
+        card.querySelector('.style-peek')!.textContent = peek(ta.value);
+        if (open && btn.classList.contains('style-peek')) ta.focus();
+      });
+    });
+    card.querySelector<HTMLDivElement>('[data-style-toggle]')!.addEventListener('click', async (e) => {
+      const el = e.currentTarget as HTMLDivElement;
+      const next = !el.classList.contains('on');
+      el.classList.toggle('on', next);
+      const set = (l: UserStyle[]) => l.map(st => st.id === id ? { ...st, enabled: next } : st);
+      const draft = drafts.get('userstyles') as UserStyle[] | undefined;
+      if (draft) drafts.set('userstyles', set(draft));
+      // Like every other switch in Settings, this one takes effect at once — unless the
+      // style itself has not been saved yet, when it waits for Save with the rest of it.
+      if (store.settings.userstyles.some(st => st.id === id)) await store.updateSettings({ userstyles: set(store.settings.userstyles) });
+      const now = drafts.get('userstyles') as UserStyle[] | undefined;
+      if (now) setDraftStyles(now); else updateSaveBar();
+      buzz();
+    });
+    card.querySelectorAll<HTMLButtonElement>('[data-style-move]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const dir = Number(btn.dataset.styleMove);
+        const next = draftStyles().slice();
+        const i = next.findIndex(st => st.id === id), j = i + dir;
+        if (i < 0 || j < 0 || j >= next.length) return;
+        [next[i], next[j]] = [next[j], next[i]];
+        setDraftStyles(next);
+        renderStyles();
+        cardOf(id)?.querySelector<HTMLButtonElement>(`[data-style-move="${dir}"]`)?.focus();
+      });
+    });
+    card.querySelector<HTMLButtonElement>('[data-style-remove]')!.addEventListener('click', () => {
+      const now = draftStyles();
+      const at = now.findIndex(st => st.id === id);
+      if (at < 0) return;
+      // Nothing to bring back in a style that was added a moment ago and left blank.
+      if (store.settings.userstyles.some(st => st.id === id) || now[at].body.trim()) goneStyles.push({ style: now[at], at });
+      setDraftStyles(now.filter(st => st.id !== id));
+      renderStyles();
+      buzz();
+    });
+    // Picking an earlier version loads it into the box as a draft, as for any prompt.
+    card.querySelector<HTMLSelectElement>('[data-style-history]')?.addEventListener('change', (e) => {
+      const sel = e.currentTarget as HTMLSelectElement;
+      const v = promptHistory[styleKey(id)]?.[Number(sel.value)];
+      if (sel.value === '' || !v) return;
+      card.querySelector<HTMLTextAreaElement>('textarea')!.value = v.text;
+      edit({ body: v.text });
+      sel.value = '';
+      toast('Earlier version loaded — Save changes to keep it');
+    });
+  });
+
+  slot.querySelectorAll<HTMLButtonElement>('[data-style-undo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const g = goneStyles.splice(Number(btn.dataset.styleUndo), 1)[0];
+      if (!g) return;
+      const next = draftStyles().slice();
+      next.splice(Math.min(g.at, next.length), 0, g.style);
+      setDraftStyles(next);
+      renderStyles();
+    });
+  });
+  const arrive = (st: UserStyle) => {
+    styleOpen.set(st.id, true);
+    setDraftStyles([...draftStyles(), st]);
+    renderStyles();
+    const card = cardOf(st.id);
+    card?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    return card;
+  };
+  $<HTMLButtonElement>('#style-add')!.addEventListener('click', () => {
+    // Off to begin with: a style still being written should not start steering replies.
+    arrive({ id: newId(), name: '', body: '', enabled: false })?.querySelector<HTMLInputElement>('.style-name')?.focus({ preventScroll: true });
+    buzz();
+  });
+  $<HTMLSelectElement>('#style-restore')?.addEventListener('change', (e) => {
+    const sel = e.currentTarget as HTMLSelectElement;
+    const r = removedStyles[Number(sel.value)];
+    if (sel.value === '' || !r) return;
+    const taken = draftStyles().some(st => st.id === r.style.id) || goneStyles.some(g => g.style.id === r.style.id);
+    arrive({ ...r.style, id: taken ? newId() : r.style.id, enabled: false });
+    toast('Style brought back — Save changes to keep it');
+  });
+  updateSaveBar();
 }
 
 function renderSettingsSheet() {
@@ -2065,13 +2332,13 @@ function renderSettingsSheet() {
       <div class="group">
         ${rowField('System Prompt — On', 'Toggle inline above the composer too', toggleControl('system_prompt_enabled', s.system_prompt_enabled))}
         ${field('System Prompt body', null, textAreaInput('system_prompt', s.system_prompt, 6))}
-        ${rowField('Userstyle 1 — On', null, toggleControl('userstyle1_enabled', s.userstyle1_enabled))}
-        ${field('Userstyle 1 name', null, textInput('userstyle1_name', s.userstyle1_name))}
-        ${field('Userstyle 1 body', null, textAreaInput('userstyle1', s.userstyle1, 5))}
-        ${rowField('Userstyle 2 — On', null, toggleControl('userstyle2_enabled', s.userstyle2_enabled))}
-        ${field('Userstyle 2 name', null, textInput('userstyle2_name', s.userstyle2_name))}
-        ${field('Userstyle 2 body', null, textAreaInput('userstyle2', s.userstyle2, 5))}
       </div>
+    </div>
+
+    <div class="sect">
+      <h3>User styles</h3>
+      <div class="sect-note">As many as you like. Each gets a switch above the message box; the ones that are on are sent with every message, in this order, to Claude or Gemini alike (never to 🎙 Transcribe).</div>
+      <div id="styles-slot"></div>
     </div>
 
     <div class="sect">
@@ -2190,16 +2457,17 @@ function renderSettingsSheet() {
   // (and files the text it replaces as a version in turn).
   body.querySelectorAll<HTMLSelectElement>('[data-history]').forEach(sel => {
     sel.addEventListener('change', () => {
-      const key = sel.dataset.history as keyof Settings;
+      const key = sel.dataset.history!;
       const v = promptHistory[key]?.[Number(sel.value)];
       const ta = body.querySelector<HTMLTextAreaElement>(`textarea[data-bind="${key}"]`);
       if (sel.value === '' || !v || !ta) return;
       ta.value = v.text;
-      draftFromControl(ta, key);
+      draftFromControl(ta, key as keyof Settings);
       sel.value = '';
       toast('Earlier version loaded — Save changes to keep it');
     });
   });
+  renderStyles();
   updateSaveBar();
   body.querySelectorAll<HTMLDivElement>('[data-toggle]').forEach(el => {
     const key = el.dataset.toggle as keyof Settings;
@@ -2212,7 +2480,7 @@ function renderSettingsSheet() {
   });
 
   // Gemini: engine, source, model list
-  const redraw = () => { const top = body.scrollTop; renderSettingsSheet(); body.scrollTop = top; };
+  const redraw = redrawSheet;
   body.querySelectorAll<HTMLButtonElement>('[data-engine-pick]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const pick = btn.dataset.enginePick as Settings['app_mode'];
