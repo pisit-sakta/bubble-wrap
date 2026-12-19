@@ -125,6 +125,38 @@ class Store {
     this.emit();
   }
 
+  // A second chat that starts out as a copy of this one: all of it (a duplicate), or
+  // everything up to and including one message (a branch). The original is not touched,
+  // and the copy becomes the open chat.
+  async copyConversation(sourceId: string, upToMessageId?: string): Promise<Conversation | null> {
+    const src = this.current?.id === sourceId ? this.current : await getConversation(sourceId);
+    if (!src) return null;
+    let msgs = src.messages;
+    if (upToMessageId) {
+      const at = msgs.findIndex(m => m.id === upToMessageId);
+      if (at === -1) return null;
+      msgs = msgs.slice(0, at + 1);
+    }
+    const now = Date.now();
+    const copy: Conversation = {
+      ...deepCopy({ ...src, messages: [] }),
+      id: cryptoRandom(),
+      title: `${upToMessageId ? 'Branch' : 'Copy'} of ${src.title || 'Untitled'}`.slice(0, 80),
+      // A branch is the conversation as it reads on screen up to that point. A duplicate
+      // is everything, the other versions of edited and regenerated messages included.
+      messages: copyMessages(msgs, !upToMessageId),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await saveConversation(copy);
+    this.conversations = await listConversations();
+    this.current = copy;
+    await setKv('lastConversationId', copy.id);
+    this.syncHook?.();
+    this.emit();
+    return copy;
+  }
+
   // Wipe every conversation on this device. The caller removes the synced copies first
   // (sync.ts), otherwise the next sync would simply download them all again.
   async deleteAllConversations() {
@@ -361,6 +393,24 @@ function fileCurrent(m: Message, state: MessageVariant) {
   const at = m.activeVariant;
   if (at !== undefined && at >= 0 && at < m.variants!.length) m.variants![at] = state;
   else m.variants!.push(state);
+}
+
+function deepCopy<T>(v: T): T {
+  return typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v));
+}
+// Messages for a copied chat. Each gets an id of its own: the screen keeps one element per
+// message id, and two chats sharing ids would be shown each other's text once either was
+// edited. (Attachments keep theirs — that is how a copy finds its recording, see db.ts.)
+function copyMessages(msgs: Message[], keepVariants: boolean): Message[] {
+  const ids = new Map<string, string>();
+  const fresh = (id: string) => ids.get(id) ?? (ids.set(id, cryptoRandom()), ids.get(id)!);
+  const copy = (m: Message): Message => {
+    const out: Message = { ...m, id: fresh(m.id) };
+    if (!keepVariants) { delete out.variants; delete out.activeVariant; }
+    else if (out.variants) out.variants = out.variants.map(v => ({ ...v, downstreamSnapshot: v.downstreamSnapshot?.map(copy) }));
+    return out;
+  };
+  return deepCopy(msgs).map(copy);
 }
 
 function snapshotMessage(m: Message): Message {

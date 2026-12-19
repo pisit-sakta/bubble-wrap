@@ -121,6 +121,10 @@ export function mount(root: HTMLElement) {
           <div class="popover-hint">Summarizes via <span id="compact-model-name"></span> and replaces history. You can also type <code>/compact</code>.</div>
         </div>
         <div class="popover-section">
+          <button class="popover-btn ghost" id="btn-duplicate">${COPY_ICON}&nbsp; Duplicate this chat</button>
+          <div class="popover-hint">This chat stays as it is. To copy only up to a certain message, use <b>Branch</b> under it.</div>
+        </div>
+        <div class="popover-section">
           <div class="popover-label">Export this conversation</div>
           <div class="export-row">
             <button class="popover-btn ghost" id="btn-export-md">⬇ Markdown</button>
@@ -189,6 +193,10 @@ export function mount(root: HTMLElement) {
   $<HTMLButtonElement>('#btn-menu')!.addEventListener('click', () => toggleDrawer(true));
   $<HTMLButtonElement>('#btn-model')!.addEventListener('click', () => toggleModelPopover());
   $<HTMLButtonElement>('#btn-compact-now')!.addEventListener('click', async () => { toggleModelPopover(false); await runCompact(); });
+  $<HTMLButtonElement>('#btn-duplicate')!.addEventListener('click', async () => {
+    if (!store.current) { toast('Nothing in this chat to copy yet'); return; }
+    await forkChat(store.current.id);
+  });
   $<HTMLButtonElement>('#btn-export-md')!.addEventListener('click', () => { toggleModelPopover(false); exportCurrentMarkdown(); });
   $<HTMLButtonElement>('#btn-export-json')!.addEventListener('click', () => { toggleModelPopover(false); exportCurrentJSON(); });
   $<HTMLButtonElement>('#btn-ws-toggle')!.addEventListener('click', async () => {
@@ -647,6 +655,10 @@ function toggleDrawer(open: boolean) {
   s.classList.toggle('open', open);
 }
 
+// Two overlapping sheets: "make a copy". Drawn, not typed — the glyphs for this are
+// missing from too many phones' fonts.
+const COPY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>';
+
 function renderConvList() {
   const list = $<HTMLDivElement>('#conv-list');
   if (!list) return;
@@ -658,6 +670,7 @@ function renderConvList() {
     <div class="conv-item ${store.current?.id === c.id ? 'active' : ''}" data-id="${c.id}">
       <div class="row">
         <div class="name">${escHtml(c.title || 'Untitled')}</div>
+        <button class="dup" data-dup="${c.id}" aria-label="Duplicate this chat" title="Duplicate this chat">${COPY_ICON}</button>
         <button class="delete" data-del="${c.id}" aria-label="Delete">✕</button>
       </div>
       <div class="preview">${escHtml(lastMessagePreview(c.messages))}</div>
@@ -666,6 +679,12 @@ function renderConvList() {
   list.querySelectorAll<HTMLDivElement>('.conv-item').forEach(it => {
     it.addEventListener('click', async (e) => {
       const tgt = e.target as HTMLElement;
+      const dup = tgt.closest<HTMLElement>('[data-dup]');
+      if (dup) {
+        e.stopPropagation();
+        await forkChat(dup.dataset.dup!);
+        return;
+      }
       if (tgt.dataset.del) {
         e.stopPropagation();
         if (replyInFlight()) return;
@@ -679,6 +698,32 @@ function renderConvList() {
       scrollToBottomSoon(true);   // a chat opens at its latest message, wherever the last one was left
     });
   });
+}
+
+// Duplicate a chat, or branch one off at a message (AI Studio's "Make a copy" and "Branch
+// from here"). Either way a new chat opens with the copied messages and the original is
+// left exactly as it was.
+async function forkChat(sourceId: string, upToMessageId?: string) {
+  if (replyInFlight()) return;   // copying a half-written reply helps nobody
+  const src = store.current?.id === sourceId ? store.current : store.conversations.find(c => c.id === sourceId);
+  if (!src || (!src.messages.length && !src.compactionSummary)) { toast('Nothing in this chat to copy yet'); return; }
+  let made: Conversation | null = null;
+  try {
+    made = await store.copyConversation(sourceId, upToMessageId);
+  } catch (e) {
+    toast(`Couldn't make the copy: ${(e as Error).message || e}`, 'error');
+    return;
+  }
+  if (!made) { toast("Couldn't find that chat to copy", 'error'); return; }
+  toggleDrawer(false);
+  toggleModelPopover(false);
+  renderChat();
+  scrollToBottomSoon(true);
+  const endsOnYours = made.messages.at(-1)?.role === 'user';
+  toast(upToMessageId
+    ? `Branched ✓ — you are in the new chat${endsOnYours ? '. Press Resend under your message for a reply, or edit it first' : ''}`
+    : 'Duplicated ✓ — you are in the copy');
+  buzz();
 }
 
 function lastMessagePreview(msgs: Message[]): string {
@@ -744,6 +789,11 @@ function renderChat() {
   }
 
   // (Removal of stray nodes handled implicitly by msgNodes pruning above.)
+
+  // Mark the last message: that is where "Resend" may show (see messageInnerHtml).
+  const tail = c.messages.length ? msgNodes.get(c.messages[c.messages.length - 1].id) : undefined;
+  for (const el of root.querySelectorAll('.msg.tail')) if (el !== tail) el.classList.remove('tail');
+  tail?.classList.add('tail');
 
   scrollToBottomSoon();
 }
@@ -984,12 +1034,19 @@ function messageInnerHtml(m: Message, isStreaming: boolean): string {
       </span>`
     : '';
 
+  // "Resend" is in every message of yours but shown (style.css) only where it applies: on
+  // the last message of the chat, when nothing has answered it — the reply was deleted,
+  // the send failed before it began, or this chat was branched off at this point. Being
+  // last is marked on the element by renderChat rather than decided here, so that a
+  // message is not rebuilt (pictures and all) each time something is added after it.
   const meta = `
     <div class="meta">
+      ${m.role === 'user' ? `<button class="resend" data-action="resend" data-mid="${m.id}" title="Ask for a reply to this message">Resend ▸</button>` : ''}
       ${m.role !== 'system' ? `<button data-action="edit" data-mid="${m.id}">Edit</button>` : ''}
       <button data-action="copy" data-mid="${m.id}">Copy</button>
       <button data-action="delete" data-mid="${m.id}">Delete</button>
       ${m.role === 'assistant' ? `<button data-action="regen" data-mid="${m.id}">Regenerate</button>` : ''}
+      ${m.role !== 'system' ? `<button data-action="branch" data-mid="${m.id}" title="Branch from here: a new chat with everything up to and including this message. This chat stays as it is.">Branch</button>` : ''}
       ${saveMenu}
     </div>
   `;
@@ -1200,6 +1257,13 @@ async function handleMessageAction(action: string, mid: string) {
   } else if (action === 'transcript-resume') {
     if (store.streaming) { toast('Still working on a reply — stop that one first'); return; }
     await streamAndAppend(mid, { resume: true });
+  } else if (action === 'branch') {
+    await forkChat(c.id, mid);
+  } else if (action === 'resend') {
+    if (store.streaming || repliesUnderWay > 0) return;
+    if (msg.role !== 'user' || c.messages.at(-1)?.id !== mid) return;
+    buzz();
+    await streamAndAppend();
   } else if (action.startsWith('save-')) {
     await saveReplyAs(action.slice(5), msg);
     msgNodes.get(mid)?.querySelector('.save-menu')?.classList.add('hidden');
@@ -1369,7 +1433,19 @@ async function onSendOrCancel() {
   await streamAndAppend();
 }
 
+// From the moment a reply is asked for until it is over, the chat is marked as busy with
+// it — which is what keeps "Resend" (offered under a message nothing has answered) from
+// showing, or working, while the answer to that very message is on its way.
+let repliesUnderWay = 0;   // one can start from inside another (a transcript, then its write-up)
 async function streamAndAppend(reuseAssistantId?: string, opts: { resume?: boolean } = {}) {
+  const chat = $<HTMLDivElement>('#chat');
+  repliesUnderWay++;
+  chat?.classList.add('launching');
+  try { await runReply(reuseAssistantId, opts); }
+  finally { if (--repliesUnderWay === 0) chat?.classList.remove('launching'); }
+}
+
+async function runReply(reuseAssistantId?: string, opts: { resume?: boolean } = {}) {
   if (!store.current) return;
   const s = store.settings;
   const gem = s.app_mode === 'gemini';

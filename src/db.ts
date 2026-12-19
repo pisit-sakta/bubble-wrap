@@ -44,18 +44,30 @@ export async function saveConversation(c: Conversation): Promise<void> {
   await db.put('conversations', c);
 }
 
-export async function deleteConversation(id: string): Promise<void> {
-  const db = await getDb();
-  // Its recordings go with it — nothing else points at them.
-  const c: Conversation | undefined = await db.get('conversations', id);
-  const walk = (msgs: Message[] = []): string[] => msgs.flatMap(m => [
+// The recordings a chat points at, wherever in it they sit.
+function mediaIds(msgs: Message[] = []): string[] {
+  return msgs.flatMap(m => [
     ...(m.attachments || []).filter(a => a.kind === 'media').map(a => a.id),
     ...(m.variants || []).flatMap(v => [
       ...(v.attachments || []).filter(a => a.kind === 'media').map(a => a.id),
-      ...walk(v.downstreamSnapshot),
+      ...mediaIds(v.downstreamSnapshot),
     ]),
   ]);
-  for (const blobId of new Set(walk(c?.messages))) await db.delete('blobs', blobId);
+}
+
+export async function deleteConversation(id: string): Promise<void> {
+  const db = await getDb();
+  // Its recordings go with it — unless another chat points at them too. A copy or a
+  // branch of a chat shares the original's recordings rather than storing a 100 MB file
+  // twice, so a recording goes only with the last chat that uses it.
+  const c: Conversation | undefined = await db.get('conversations', id);
+  const mine = new Set(mediaIds(c?.messages));
+  if (mine.size) {
+    for (const other of (await db.getAll('conversations')) as Conversation[]) {
+      if (other.id !== id) for (const used of mediaIds(other.messages)) mine.delete(used);
+    }
+  }
+  for (const blobId of mine) await db.delete('blobs', blobId);
   await db.delete('conversations', id);
 }
 
